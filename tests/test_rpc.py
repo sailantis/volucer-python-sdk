@@ -592,5 +592,59 @@ def base64(text) -> str:
     return module.b64encode(raw).decode("ascii")
 
 
+class WebSocketClientTest(unittest.TestCase):
+    """The RPC half of the WebSocket namespace.
+
+    A process with no worker slot ? a cron script, a queue consumer ? reaches the same namespace a
+    handler does. What is asserted is that it names what it reaches, because it has no connection of
+    its own, and that it sends the same call: a registry cannot tell the two producers apart.
+    """
+
+    def test_publish_names_the_channel_and_reports_the_count(self) -> None:
+        plane = Rpc.__new__(Rpc)
+        calls: list = []
+        plane.call = lambda name, params=None: (  # type: ignore[method-assign]
+            calls.append((name, params))
+            or {"delivered": 3, "closed": [9]}
+        )
+
+        answer = plane.websocket().publish("lobby", "news", except_=7)
+
+        self.assertEqual("websocket.publish", calls[0][0])
+        self.assertEqual("lobby", calls[0][1]["channel"])
+        self.assertEqual(7, calls[0][1]["except"], "the sender can be skipped")
+        self.assertEqual(3, answer["delivered"])
+        self.assertEqual([9], answer["closed"], "and the count that could not keep up")
+
+    def test_a_directed_send_names_another_connection(self) -> None:
+        plane = Rpc.__new__(Rpc)
+        calls: list = []
+        plane.call = lambda name, params=None: calls.append((name, params)) or {}  # type: ignore[method-assign]
+
+        plane.websocket().send(42, b"\x00\x01", binary=True)
+
+        self.assertEqual("websocket.send", calls[0][0])
+        self.assertEqual(42, calls[0][1]["connection"])
+        self.assertTrue(calls[0][1]["binary"])
+        self.assertEqual("AAE=", calls[0][1]["data"], "the payload is base64, so bytes survive JSON")
+
+    def test_a_count_is_answered_and_a_channel_can_narrow_it(self) -> None:
+        plane = Rpc.__new__(Rpc)
+        seen: list = []
+
+        def call(name, params=None):
+            seen.append((name, params))
+            return {"connections": 42, "channels": ["lobby"]}
+
+        plane.call = call  # type: ignore[method-assign]
+
+        self.assertEqual(42, plane.websocket().connections())
+        self.assertEqual(42, plane.websocket().connections("lobby"))
+        self.assertEqual(["lobby"], plane.websocket().channels())
+        self.assertEqual("websocket.connections", seen[0][0])
+        self.assertEqual({"channel": "lobby"}, seen[1][1])
+        self.assertEqual("websocket.channels", seen[2][0])
+
+
 if __name__ == "__main__":
     unittest.main()

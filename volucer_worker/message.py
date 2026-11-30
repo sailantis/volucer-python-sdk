@@ -8,6 +8,8 @@ not these objects.
 
 from __future__ import annotations
 
+import base64
+import json
 from dataclasses import dataclass, field
 from typing import Iterable
 from urllib.parse import parse_qsl
@@ -96,6 +98,230 @@ class Request:
             return False
         rest = media_type.removeprefix("application/grpc")
         return rest == "" or rest[0] in ";+-"
+
+
+#: The three kinds of event a WebSocket connection produces.
+#:
+#: Named constants rather than bare strings, because an application branches on them and a typo in a
+#: literal is a handler that silently never runs.
+WS_OPEN = "open"
+WS_MESSAGE = "message"
+WS_CLOSE = "close"
+
+
+@dataclass(slots=True)
+class WebSocket:
+    """One event on a WebSocket connection, as a Python handler sees it.
+
+    A connection is **not** a process. The server owns the socket and parses RFC 6455 frames, so a
+    thousand idle connections hold no Python process at all; a message arrives here as an ordinary
+    request, occupies a worker for as long as the handler runs, and is released. That is the whole
+    reason this object exists rather than a socket.
+
+    ::
+
+        def handle(sock: WebSocket, worker: Worker) -> str | None:
+            if sock.event == WS_OPEN:
+                sock.join("lobby")          # membership lives in the server's registry
+                return None
+            if sock.event == WS_MESSAGE:
+                return sock.json()["text"]  # the return value becomes the reply frame
+            return None                     # WS_CLOSE: free per-connection state
+
+        worker.on_websocket(handle)
+        worker.run(serve_page)
+    """
+
+    #: The site that owns this connection.
+    site: str = ""
+    #: This connection's id, as the server numbers it ? the value :meth:`send_to` takes.
+    connection: int = 0
+    #: The handshake's request target, exactly as the client sent it.
+    uri: str = "/"
+    #: One of :data:`WS_OPEN`, :data:`WS_MESSAGE`, :data:`WS_CLOSE`.
+    event: str = WS_MESSAGE
+    #: The message's bytes, or ``b""`` for an ``open`` or a ``close``.
+    payload: bytes = b""
+    #: Whether the message arrived as a binary frame.
+    binary: bool = False
+    #: The subprotocol that was negotiated, or ``None`` when the endpoint names none.
+    protocol: str | None = None
+    #: The client's headers, in the order it sent them.
+    headers: list[tuple[str, str]] = field(default_factory=list)
+
+    #: The call plane the helpers below reach the server over.
+    _calls: object = None
+
+    @property
+    def text(self) -> str:
+        """The payload decoded as UTF-8, with replacement rather than an exception.
+
+        A text frame is *required* to be UTF-8 by the protocol, so the replacement only ever
+        replaces something the server already validated ? but a handler that raises on a
+        malformed message would take a connection down for a client's mistake, and this is the
+        convenience accessor rather than the exact one. :attr:`payload` is always the bytes.
+        """
+        return self.payload.decode("utf-8", "replace")
+
+    def json(self) -> object:
+        """The payload decoded as JSON, or ``None`` when it is not JSON.
+
+        ``None`` rather than an exception, for the reason :attr:`text` gives: an application that
+        *requires* JSON should check and :meth:`close` with code ``1008``.
+        """
+        if not self.payload:
+            return None
+        try:
+            return json.loads(self.payload)
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+    def header(self, name: str) -> str | None:
+        """A header's value, case-insensitively, or ``None``."""
+        lowered = name.lower()
+        for key, value in self.headers:
+            if key.lower() == lowered:
+                return value
+        return None
+
+    def query(self) -> dict[str, str]:
+        """The query string's parameters, decoded."""
+        mark = self.uri.find("?")
+        if mark < 0:
+            return {}
+        return dict(parse_qsl(self.uri[mark + 1 :], keep_blank_values=True))
+
+    # ------------------------------------------------------------------ helpers
+
+    def send(self, payload: bytes | str, binary: bool | None = None) -> None:
+        """Send a message to **this** connection.
+
+        ``binary`` defaults to the type the peer last sent, which makes a reply to a text message a
+        text message without the handler saying so.
+        """
+        self.send_to(self.connection, payload, self.binary if binary is None else binary)
+
+    def send_to(self, connection: int, payload: bytes | str, binary: bool = False) -> None:
+        """Send a message to **another** connection, by id."""
+        self._calls.call(  # type: ignore[attr-defined]
+            "websocket.send",
+            {
+                "connection": connection,
+                "data": _b64(payload),
+                "binary": binary,
+            },
+        )
+
+    def publish(
+        self,
+        channel: str,
+        payload: bytes | str,
+        binary: bool = False,
+        except_: int | None = None,
+    ) -> dict[str, object]:
+        """Send a message to every connection in a channel.
+
+        **One call, N sockets, no Python per recipient.** The answer names how many were reached and,
+        in ``closed``, which could not keep up and are being disconnected with ``1011``.
+        """
+        params: dict[str, object] = {
+            "channel": channel,
+            "data": _b64(payload),
+            "binary": binary,
+        }
+        if except_ is not None:
+            params["except"] = except_
+        return self._calls.call("websocket.publish", params)  # type: ignore[attr-defined]
+
+    def join(self, channel: str) -> None:
+        """Join a channel, so a :meth:`publish` reaches this connection.
+
+        **Membership is the server's, not this object's**: a publish from *another* connection's
+        handler ? or from a cron script over ``[rpc]`` ? has to see it, so the list lives in the
+        connection registry.
+        """
+        self._calls.call(  # type: ignore[attr-defined]
+            "websocket.join", {"connection": self.connection, "channel": channel}
+        )
+
+    def leave(self, channel: str) -> None:
+        """Leave a channel."""
+        self._calls.call(  # type: ignore[attr-defined]
+            "websocket.leave", {"connection": self.connection, "channel": channel}
+        )
+
+    def channels(self) -> list[str]:
+        """The channels this connection is in."""
+        answer = self._calls.call(  # type: ignore[attr-defined]
+            "websocket.channelsOf", {"connection": self.connection}
+        )
+        return list(answer["channels"])
+
+    def close(self, code: int = 1000, reason: str = "") -> None:
+        """Close this connection with a code.
+
+        The four codes an application may send are ``1000`` (normal), ``1001`` (going away),
+        ``1008`` (policy) and ``1011`` (internal). ``1005`` and ``1006`` may not be sent at all.
+        """
+        params: dict[str, object] = {"connection": self.connection, "code": code}
+        if reason:
+            params["reason"] = reason
+        self._calls.call("websocket.close", params)  # type: ignore[attr-defined]
+
+
+def _b64(payload: bytes | str) -> str:
+    """Base64 of a payload, which is how a frame's bytes travel in a JSON parameter."""
+    raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _wire_pairs(value: object) -> list[tuple[str, str]]:
+    """A ``[[name, value], ?]`` field as pairs, dropping anything malformed.
+
+    A local copy of the rule the worker uses for its own request head, because this module must not
+    import the worker: the worker imports it. A pair that is not two elements is dropped, which is
+    what a malformed frame actually produces; a non-string member is cast rather than dropped.
+    """
+    if not isinstance(value, list):
+        return []
+    pairs: list[tuple[str, str]] = []
+    for pair in value:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            pairs.append((str(pair[0]), str(pair[1])))
+    return pairs
+
+
+def websocket_event(metadata: dict[str, object], body: bytes) -> WebSocket | None:
+    """The :class:`WebSocket` a request head describes, or ``None`` for an ordinary request.
+
+    One function so the wire spelling lives in one place: ``websocket.connection``, ``.kind``,
+    ``.binary``, with the handshake's ``uri`` and ``headers`` taken from the request they arrived
+    on.
+    """
+    event = metadata.get("websocket")
+    if not isinstance(event, dict):
+        return None
+
+    kind = event.get("kind")
+    return WebSocket(
+        site=_header_value(metadata, "x-volucer-site") or "",
+        connection=int(event.get("connection", 0)),
+        uri=str(metadata.get("uri", "/")),
+        event=str(kind) if kind is not None else WS_MESSAGE,
+        payload=body,
+        binary=event.get("binary") is True,
+        protocol=_header_value(metadata, "sec-websocket-protocol"),
+        headers=_wire_pairs(metadata.get("headers")),
+    )
+
+
+def _header_value(metadata: dict[str, object], name: str) -> str | None:
+    """A header's value from a request head, case-insensitively."""
+    lowered = name.lower()
+    for key, value in _wire_pairs(metadata.get("headers")):
+        if str(key).lower() == lowered:
+            return str(value)
+    return None
 
 
 @dataclass(slots=True)

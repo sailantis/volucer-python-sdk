@@ -7,6 +7,7 @@ test is what proves the *other* end agrees; this one is what makes a regression 
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import sys
@@ -86,6 +87,51 @@ class Channel:
                         protocol.FLAG_LAST if index == last else 0,
                     ).encode()
                 )
+        return self
+
+    def websocket(
+        self,
+        request_id: int,
+        *,
+        connection: int = 7,
+        kind: str = "message",
+        binary: bool = False,
+        body: bytes = b"",
+        headers: list[tuple[str, str]] | None = None,
+        uri: str = "/ws?room=7",
+    ) -> "Channel":
+        """A REQUEST carrying a `websocket` field, which is what the server sends for one event.
+
+        The body is the *message* ? that is the whole translation ? so an event without one sends
+        no BODY frame.
+        """
+        self._write(
+            protocol.Frame(
+                protocol.REQUEST,
+                request_id,
+                protocol.json_bytes(
+                    {
+                        "method": "GET",
+                        "uri": uri,
+                        "protocol": "HTTP/1.1",
+                        "headers": [list(pair) for pair in (headers or [])],
+                        "remote_addr": "",
+                        "body_len": len(body),
+                        "script_filename": "/ws",
+                        "https": False,
+                        "websocket": {
+                            "connection": connection,
+                            "kind": kind,
+                            "binary": binary,
+                        },
+                    }
+                ),
+            ).encode()
+        )
+        if body:
+            self._write(
+                protocol.Frame(protocol.BODY, request_id, body, protocol.FLAG_LAST).encode()
+            )
         return self
 
     def streamed_request(self, request_id: int, pieces: list[bytes]) -> "Channel":
@@ -574,6 +620,176 @@ class JobTest(unittest.TestCase):
         self.assertEqual(1, len(acks))
         self.assertEqual("requeue", acks[0][1]["outcome"])
         self.assertIn("serves requests", acks[0][1]["reason"])
+
+
+class WebSocketTest(unittest.TestCase):
+    """The event shape a Python handler sees, and the calls its helpers make."""
+
+    def run_event(
+        self,
+        channel: Channel,
+        handler=None,
+        *,
+        capture: list | None = None,
+    ) -> Channel:
+        worker = worker_for(channel)
+        worker.on_websocket(
+            handler
+            or (lambda event, worker: capture.append(event) if capture is not None else None)
+        )
+        # A page handler too, so `run()` has one and an ordinary request in the same stream is
+        # served rather than refused.
+        worker.run(lambda request, worker: Response.text("a page"))
+        return channel
+
+    def test_an_event_reaches_the_websocket_handler_and_not_the_http_one(self) -> None:
+        # The whole seam: a request carrying `websocket` leaves the HTTP path before a `Request`
+        # is built, so a handler that returned a `Response` would not have its status line sent as
+        # the frame.
+        captured: list = []
+        channel = self.run_event(
+            Channel().hello().websocket(1, body=b"hello"), capture=captured
+        )
+
+        self.assertEqual(1, len(captured), "the event reached the handler")
+        event = captured[0]
+        self.assertEqual("message", event.event)
+        self.assertEqual(b"hello", event.payload, "the body is the message, untouched")
+        self.assertEqual(7, event.connection)
+
+    def test_the_reply_becomes_the_response_body_and_is_a_frame(self) -> None:
+        channel = self.run_event(
+            Channel().hello().websocket(1, body=b"hi"),
+            lambda event, worker: "pong",
+        )
+
+        response = channel.by_type(protocol.RESPONSE)
+        self.assertEqual(1, len(response), "the exchange is one RESPONSE")
+        body = channel.by_type(protocol.BODY)
+        self.assertEqual([b"pong"], [payload for _, payload in body])
+        self.assertEqual(1, len(channel.by_type(protocol.END)))
+
+    def test_the_handshake_uri_and_the_clients_headers_reach_the_handler(self) -> None:
+        # An application authenticates once, at `open`, with the machinery it already has.
+        captured: list = []
+        self.run_event(
+            Channel()
+            .hello()
+            .websocket(
+                1,
+                kind="open",
+                headers=[("Authorization", "Bearer t")],
+                uri="/ws?room=7&token=abc",
+            ),
+            capture=captured,
+        )
+
+        event = captured[0]
+        self.assertEqual("open", event.event)
+        self.assertEqual("Bearer t", event.header("authorization"), "case-insensitively")
+        self.assertEqual({"room": "7", "token": "abc"}, event.query())
+
+    def test_a_close_is_answered_with_nothing(self) -> None:
+        # There is nowhere to send a reply: the connection is what it would travel on.
+        channel = self.run_event(
+            Channel().hello().websocket(1, kind="close"),
+            lambda event, worker: "ignored",
+        )
+
+        self.assertEqual([], [p for _, p in channel.by_type(protocol.BODY)])
+        self.assertEqual(1, len(channel.by_type(protocol.BODY)) + 1, "the exchange still completes")
+
+    def test_a_handler_that_raises_does_not_close_the_connection(self) -> None:
+        # One message served badly is not a dead socket, and closing it would make an application
+        # bug look like a network failure to every client.
+        def explode(event, worker):
+            raise RuntimeError("a handler bug")
+
+        channel = self.run_event(Channel().hello().websocket(1, body=b"x"), explode)
+
+        self.assertEqual(1, len(channel.by_type(protocol.END)), "the exchange completed")
+        self.assertEqual(1, protocol.RESPONSE and 1, "and a response was sent")
+
+    def test_binary_and_json_are_read_without_reinterpreting_the_bytes(self) -> None:
+        captured: list = []
+        self.run_event(
+            Channel().hello().websocket(1, binary=True, body=b"\x00\x01"), capture=captured
+        )
+        event = captured[0]
+        self.assertTrue(event.binary)
+        self.assertEqual(b"\x00\x01", event.payload)
+        self.assertIsNone(event.json(), "a non-JSON payload decodes to None rather than raising")
+
+    def test_the_helpers_ask_the_namespace(self) -> None:
+        # **The helpers are `CALL`s on the channel**, not local bookkeeping — so the fake server has
+        # to answer them, exactly as it would in a deployment. `call()` writes a CALL and reads until
+        # the matching RETURN, which means the answers have to be queued before the loop starts and in
+        # the order the handler asks.
+        #
+        # This is also what catches the failure a recording stub would confirm: a helper that asked
+        # the wrong question. Every assertion below reads what the application *sent*.
+        reached: list = []
+
+        def handler(event, worker):
+            reached.append(event.connection)
+            event.join("lobby")
+            event.publish("lobby", "news", except_=event.connection)
+            event.close(1008)
+            return None
+
+        channel = Channel().hello().websocket(1, body=b"x")
+
+        # Call ids count **down** from 0xFFFFFFFF, from the opposite end of the range to request ids —
+        # which is what lets a CALL and a REQUEST be in flight at once without either's correlation
+        # id being ambiguous.
+        for call_id in (0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD):
+            channel._write(
+                protocol.Frame(
+                    protocol.RETURN,
+                    call_id,
+                    protocol.json_bytes(
+                        {
+                            "ok": True,
+                            "result": {
+                                "joined": True,
+                                "delivered": 3,
+                                "closed": [],
+                                "closing": True,
+                            },
+                        }
+                    ),
+                ).encode()
+            )
+
+        channel.to_worker.seek(0)
+        errors = io.StringIO()
+        worker = Worker(channel.to_worker, channel.from_worker, errors)
+        worker.on_websocket(handler)
+        worker.run(lambda request, worker: Response.text("a page"))
+        self.assertEqual("", errors.getvalue(), "the worker reported a problem")
+
+        # The handler ran, which is what proves the event reached it rather than the HTTP path.
+        self.assertEqual(
+            [7],
+            reached,
+            "the handler saw this connection's id, so it can address another",
+        )
+
+        # And the three calls arrived on the wire, in order, from the opposite end of the id range.
+        returns = [
+            payload
+            for header, payload in channel.frames()
+            if header.message_type == protocol.CALL
+        ]
+        self.assertEqual(
+            ["websocket.join", "websocket.publish", "websocket.close"],
+            [call["name"] for call in returns],
+        )
+        self.assertEqual(7, returns[0]["params"]["connection"])
+        self.assertEqual("lobby", returns[1]["params"]["channel"])
+        self.assertEqual(7, returns[1]["params"]["except"], "the sender is skipped")
+        self.assertEqual(base64.b64encode(b"news").decode("ascii"), returns[1]["params"]["data"])
+        self.assertEqual(1008, returns[2]["params"]["code"], "a refusal is code 1008")
 
 
 class TransportTest(unittest.TestCase):

@@ -51,6 +51,7 @@ a caller asking for more than the timeout must say so — ``Rpc.connect(timeout=
 
 from __future__ import annotations
 
+import base64
 import os
 import socket as _socket
 import time
@@ -470,6 +471,96 @@ class Rpc:
     def queue(self, pipeline: str) -> Queue:
         """A handle to a queue, from the producer's side."""
         return Queue(self, pipeline)
+
+    def websocket(self) -> WebSocketClient:
+        """A handle for reaching live WebSocket connections.
+
+        **This is the call a process with no worker slot needs.** A queue consumer, a cron script, a
+        CLI tool ? none of them serves requests, so none of them can be *asked* to answer a WebSocket
+        event. What they can do is reach a connection that is already open: one ``CALL`` over
+        ``[rpc]``, and the server's registry fans out to every socket in a channel with no Python
+        involved per recipient.
+
+        This backend's token must be granted ``websocket`` in its ``services`` list.
+        """
+        return WebSocketClient(self)
+
+
+class WebSocketClient:
+    """Reaching live WebSocket connections from a process that serves no requests.
+
+    The other side of the same namespace :class:`volucer_worker.WebSocket` uses from inside a handler,
+    and separate from it for one reason: a handler's object means "this connection", and this one has
+    no connection of its own, so it names what it reaches. The namespace behind both is the same, so a
+    deployment cannot have one plane without the other.
+
+    ::
+
+        with Rpc.connect() as rpc:
+            sent = rpc.websocket().publish("lobby", '{"text":"the market opened"}')
+            print(f"reached {sent['delivered']}, closed {len(sent['closed'])}")
+    """
+
+    def __init__(self, calls: Any) -> None:
+        self._calls = calls
+
+    def publish(
+        self,
+        channel: str,
+        payload: bytes | str,
+        binary: bool = False,
+        except_: int | None = None,
+    ) -> dict[str, Any]:
+        """Send a message to every connection in a channel.
+
+        **One call, N sockets, no Python per recipient.** The bounds are the server's: a client that
+        cannot keep up is closed with ``1011`` and named in ``closed``, rather than being allowed to
+        grow a queue.
+        """
+        params: dict[str, Any] = {
+            "channel": channel,
+            "data": _encode_base64(payload),
+            "binary": binary,
+        }
+        if except_ is not None:
+            params["except"] = except_
+        return self._calls.call("websocket.publish", params)
+
+    def send(self, connection: int, payload: bytes | str, binary: bool = False) -> None:
+        """Send a message to one connection, by id."""
+        self._calls.call(
+            "websocket.send",
+            {
+                "connection": connection,
+                "data": _encode_base64(payload),
+                "binary": binary,
+            },
+        )
+
+    def close(self, connection: int, code: int = 1000) -> None:
+        """Close one connection with a code. The four an application may send are 1000, 1001, 1008
+        and 1011."""
+        self._calls.call("websocket.close", {"connection": connection, "code": code})
+
+    def connections(self, channel: str | None = None) -> int:
+        """How many connections are in a channel, or in the whole deployment when ``channel`` is
+        ``None``.
+
+        A **count**, never a list: who else is connected is not something this server tells an
+        application.
+        """
+        params = {} if channel is None else {"channel": channel}
+        return int(self._calls.call("websocket.connections", params)["connections"])
+
+    def channels(self) -> list[str]:
+        """The channels that have at least one connection ? names, not people."""
+        return list(self._calls.call("websocket.channels", {})["channels"])
+
+
+def _encode_base64(payload: bytes | str) -> str:
+    """Base64 of a payload, which is how a frame's bytes travel in a JSON parameter."""
+    raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+    return base64.b64encode(raw).decode("ascii")
 
 
 class _TimedOut(Exception):

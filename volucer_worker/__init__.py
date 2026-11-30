@@ -29,10 +29,10 @@ from __future__ import annotations
 
 import sys
 
-from .message import Job, Request, Response
+from .message import Job, Request, Response, WebSocket
 from .protocol import ProtocolError
 from .worker import Worker, real_stdout, runtime, socket_address, unix_path
-from .rpc import Rpc
+from .rpc import Rpc, WebSocketClient
 from . import grpc, supervisor, wsgi
 
 __version__ = "0.1.0"
@@ -42,6 +42,8 @@ __all__ = [
     "ProtocolError",
     "Request",
     "Response",
+    "WebSocket",
+    "WebSocketClient",
     "Rpc",
     "Worker",
     "grpc",

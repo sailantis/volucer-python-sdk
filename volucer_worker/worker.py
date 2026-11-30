@@ -32,7 +32,8 @@ import time
 from typing import Any, Callable, Iterable
 
 from . import protocol
-from .message import Job, Request, Response, iter_headers
+from . import message
+from .message import Job, Request, Response, WebSocket, iter_headers
 from .protocol import ProtocolError
 
 #: The environment variable naming a socket to connect to instead of using stdio.
@@ -189,6 +190,10 @@ class Worker:
         self._call_handler: Callable[[dict[str, Any]], Any] | None = None
         self._grpc_handler: Callable[[Request, "Worker"], Any] | None = None
         self._http_handler: Callable[[Request, "Worker"], Any] | None = None
+        #: What answers a WebSocket event, in :meth:`run` mode. A third handler rather than a
+        #: branch inside ``_http_handler``, because an event is not an HTTP request: its body is a
+        #: message, its reply is a frame, and its ``close`` has no reply at all.
+        self._websocket_handler: Callable[["WebSocket", "Worker"], Any] | None = None
         self._job_handler: Callable[[Job, "Worker"], Any] | None = None
         self._last_call_known = True
 
@@ -426,6 +431,13 @@ class Worker:
                 # the first BODY frame for its own response. One absent key would desynchronise
                 # every request, so the party that has to cope is the one that advertises.
                 "stream_request_body": True,
+                # **This SDK can serve a WebSocket connection's events.** The server routes an
+                # `open`, `message` or `close` only to a worker that says so, and refuses the
+                # handshake when any worker in the pool did not ? so a client retries rather than
+                # believing it is connected to a process that cannot answer. Same direction as
+                # `stream_request_body`, and for the sharper reason: an older SDK decodes this as
+                # False and is simply never offered a connection.
+                "websocket": True,
             },
         )
 
@@ -488,7 +500,11 @@ class Worker:
     def _dispatch(self, header: protocol.Header, payload: bytes) -> None:
         """One frame, on either loop. The two loops differ only in what they registered."""
         if header.message_type == protocol.REQUEST:
-            if self._http_handler is None and self._grpc_handler is None:
+            if (
+                self._http_handler is None
+                and self._grpc_handler is None
+                and self._websocket_handler is None
+            ):
                 self.diagnose(
                     "the server sent a REQUEST to a consumer; this worker is configured for "
                     "the wrong mode, and the request is being refused"
@@ -545,6 +561,20 @@ class Worker:
         # what makes the streamed case readable at all.
         body = self._read_body(header.request_id, _optional_int(metadata, "body_len"))
 
+        # **A WebSocket event leaves the HTTP path entirely.** Its reply is a frame rather than a
+        # response head, and its `close` has no reply at all ? so it is branched here, before a
+        # `Request` is built, rather than beside the gRPC case below. A handler that returned a
+        # `Response` for an event would otherwise have its status line sent as the frame.
+        event = message.websocket_event(metadata, body)
+        if event is not None:
+            # **The call plane is the worker itself**, attached here rather than passed to
+            # `websocket_event`, because the helpers need a `CallPlane` and the worker is one. A
+            # separate object would be a second way to reach the same channel, and the one that
+            # mattered ? `call()` refusing outside a request ? would have to be reimplemented.
+            event._calls = self
+            self._serve_websocket_event(event)
+            return
+
         request = Request(
             method=str(metadata.get("method", "GET")),
             uri=str(metadata.get("uri", "/")),
@@ -578,6 +608,89 @@ class Worker:
 
         duration_us = int((time.perf_counter() - started) * 1_000_000)
         self._respond(response, app_status, duration_us)
+
+    def _serve_websocket_event(self, event: "WebSocket") -> None:
+        """Answer one WebSocket event, and put the reply ? if any ? on the wire.
+
+        # Why the reply is a RESPONSE and not a frame type of its own
+
+        Because the worker protocol's exchange is one shape: a request is answered by a response
+        head, its bodies and an END. An event *is* a request ? the server translates it into one ?
+        so its answer is an ordinary response, and the only thing the server reads differently is
+        that it turns the body into a frame instead of writing it to a socket.
+
+        # Why an exception does not close the connection
+
+        A handler that raised served *one message* badly. Closing the socket would make an
+        application bug look like a network failure to every client, and the client cannot retry a
+        connection it did not choose to close. The failure is diagnosed and answered with an empty
+        body; a handler that wants the client gone calls :meth:`WebSocket.close`.
+        """
+        started = time.perf_counter()
+        app_status = 0
+        reply: object = None
+
+        try:
+            handler = self._websocket_handler
+            if handler is None:
+                raise ProtocolError(
+                    "a WebSocket event arrived at a worker that registered no WebSocket handler; "
+                    "call Worker.on_websocket() or Worker.serve_websocket()"
+                )
+            reply = handler(event, self)
+        except Exception as error:  # noqa: BLE001 ? a handler may raise anything
+            self.diagnose(
+                f"uncaught {type(error).__name__} while serving a WebSocket {event.event}: {error}"
+            )
+            app_status = 1
+
+        # **A close is never answered.** The connection is what the reply would travel on, and there
+        # is nothing to send it on ? so the exchange completes with an empty body purely to release
+        # the server's request slot.
+        if event.event == message.WS_CLOSE:
+            reply = None
+
+        if isinstance(reply, (bytes, str)):
+            payload = reply.encode("utf-8") if isinstance(reply, str) else reply
+        else:
+            payload = b""
+
+        duration_us = int((time.perf_counter() - started) * 1_000_000)
+        self._respond(Response(body=payload), app_status, duration_us)
+
+    def on_websocket(self, handler: Callable[["WebSocket", "Worker"], Any]) -> None:
+        """Register the handler a WebSocket event reaches, **without** starting the loop.
+
+        The sibling of :meth:`Worker.on_call` and :meth:`Worker.on_grpc`, and it exists for the same
+        reason: a worker that serves both pages and sockets registers both and then calls
+        :meth:`run`, because ``run`` is what installs the loop and it can only be installed once.
+
+        ::
+
+            worker.on_websocket(handle_message)
+            worker.run(wsgi.call(application))     # one loop, two kinds of work
+        """
+        self._websocket_handler = handler
+
+    def serve_websocket(self, handler: Callable[["WebSocket", "Worker"], Any]) -> None:
+        """Register the handler **and** serve until the channel closes.
+
+        The shortcut for a worker that serves only sockets. A worker that serves both registers with
+        :meth:`on_websocket` and calls :meth:`run`.
+
+        What the handler returns becomes the reply: ``bytes`` or ``str`` for a frame of the peer's
+        own type, anything else for nothing.
+        """
+        self.on_websocket(handler)
+
+        def _page_unless_socket(request: Request, worker: "Worker") -> Any:
+            return Response.text(
+                "this worker serves WebSocket connections; an HTTP request reached it because "
+                "its backend has no HTTP route and this process has no HTTP handler\n",
+                404,
+            )
+
+        self.run(_page_unless_socket)
 
     def _read_body(self, request_id: int, body_len: int | None) -> bytes:
         """Read the request body from the BODY frames that follow a REQUEST.

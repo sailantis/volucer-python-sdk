@@ -380,9 +380,83 @@ worker that does not report is one the pool never recycles on memory — see
 | `LOG` / `METRIC` | `Worker.emit_log(...)`, `Worker.emit_metric(...)` |
 | `CONTROL` | Answered by the SDK; `drain` and `shutdown` stop the loop |
 | `PING` / `PONG` | Answered by the SDK |
+| A WebSocket event | `Worker.on_websocket(handler)`, or `Worker.serve_websocket(handler)` for a worker that serves only sockets ? see below |
 
 `Worker.recycle()` asks to be replaced after the current request, which is reported as
 `keep_alive = false` in `END`.
+
+## WebSockets
+
+With a `worker` or `attach` backend, Volucer owns the WebSocket connection and calls your handler for
+events and messages. It handles the handshake, RFC 6455 frames, pings, and close codes. Each message
+arrives as an ordinary request whose body is the message, preserving the pool's one-request-at-a-time
+model. Idle connections use no worker slot or Python process.
+
+Configure the endpoint in the server's `volucer.toml`:
+
+```toml
+[sites.example.websockets]
+path    = "/ws"
+backend = "app"          # must be a `worker` or `attach` backend
+```
+
+and serve it:
+
+```python
+from volucer_worker import WebSocket, Worker, wsgi
+
+def handle(sock: WebSocket, worker: Worker) -> str | None:
+    if sock.event == WebSocket.OPEN:
+        sock.join("lobby")            # membership lives in the server's registry
+        return None
+    if sock.event == WebSocket.MESSAGE:
+        return sock.json()["text"]    # the return value becomes the reply frame
+    return None                       # WebSocket.CLOSE: free per-connection state
+
+worker = Worker.connect()
+worker.on_websocket(handle)
+worker.run(wsgi.call(application))    # one worker, one loop, pages and sockets
+```
+
+The return value determines the reply: a `str` or `bytes` sends a frame matching the incoming type;
+other values send nothing. `CLOSE` events cannot be answered. If a handler raises, the error is reported
+and an empty response is sent without closing the connection. Close it deliberately with
+`sock.close(1008)`.
+
+| `WebSocket` member | Purpose |
+| --- | --- |
+| `event` | `WebSocket.OPEN`, `.MESSAGE` or `.CLOSE` |
+| `connection` | This connection's ID, used by `send_to()` and `except_` |
+| `payload`, `binary`, `json()`, `text` | Message bytes, frame type, and decoded forms |
+| `uri`, `query()`, `header(name)` | Handshake request target, query, and client headers |
+| `protocol`, `site` | Negotiated subprotocol and owning site |
+| `send(payload, binary=None)` | Send a frame on this connection |
+| `send_to(connection, payload)` | Send to another connection by ID |
+| `publish(channel, payload, except_=?)` | Send to every connection in a channel |
+| `join()`, `leave()`, `channels()` | Manage channel membership in the server registry |
+| `close(code)`, `connection_count` | Close with a code; count connections |
+
+`publish()` returns `{"delivered": n, "closed": [...]}`. The `closed` list identifies slow clients
+disconnected with `1011`.
+
+> **Python handles events; it does not poll sockets.** Between requests, the worker waits for work. A
+> handler can send through the `WebSocket` helpers, while a cron job or queue consumer can publish through
+> `Rpc.websocket()`. Volucer delivers to each recipient without a separate Python call.
+
+### From a process that serves no requests
+
+Use `Rpc.websocket()` to get a `WebSocketClient` for the same namespace over `[rpc]`. Since it has no
+connection of its own, it targets connections or channels explicitly:
+
+```python
+with Rpc.connect() as rpc:
+    sent = rpc.websocket().publish("lobby", '{"text": "the market opened"}')
+    print(f"reached {sent['delivered']}, closed {len(sent['closed'])}")
+```
+
+Available methods are `publish(channel, ?)`, `send(connection, ?)`, `close(connection, code)`,
+`connections(channel?)`, and `channels()`. They use the same `websocket.*` calls as worker handlers.
+The backend's `services` must include `websocket` to grant access.
 
 ## gRPC
 
