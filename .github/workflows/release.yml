@@ -32,3 +32,38 @@ jobs:
 
       - name: Publish
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  # The GitHub Release, created **after** the upload succeeded, so a release page
+  # never points at a version the index does not have.
+  #
+  # It is a separate job because `publish` runs in the `pypi` environment, whose only
+  # permission is the OIDC token PyPI trusted publishing needs. Creating a release
+  # needs `contents: write`, and granting that to the job that holds the upload token
+  # would widen it for no reason.
+  #
+  # The body is read from CHANGELOG.md rather than written here, which is the point:
+  # 0.2.0 to 0.4.0 were announced by hand, and 0.3.0 went out while its entry was
+  # still under `## [Unreleased]`. A release whose notes are generated from the
+  # changelog cannot describe a version the changelog does not document — and if the
+  # section is missing, `release-notes.py` fails instead of posting an empty page.
+  github-release:
+    name: Create the GitHub Release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # `--generate-notes` is deliberately absent. It builds a list of commits from
+      # the previous tag, which is a different thing from what the changelog says
+      # shipped, and the two would then disagree on the same page.
+      - name: Create the release from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/release-notes.py "$GITHUB_REF_NAME" > release-notes.md
+          gh release create "$GITHUB_REF_NAME" \
+            --title "${GITHUB_REF_NAME#v}" \
+            --notes-file release-notes.md \
+            --verify-tag
