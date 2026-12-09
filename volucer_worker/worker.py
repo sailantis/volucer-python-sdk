@@ -198,8 +198,25 @@ class Worker:
         self._websocket_handler: Callable[["WebSocket", "Worker"], Any] | None = None
         self._job_handler: Callable[[Job, "Worker"], Any] | None = None
         self._last_call_known = True
+        #: Which master boot this worker inherited, reported as ``boot_id`` in ``HELLO_ACK``.
+        #:
+        #: Zero means unknown, which is what a ``worker`` backend — a process volucer ``exec``s,
+        #: with no master above it — honestly reports. Under
+        #: :func:`volucer_worker.supervisor.serve` the master stamps a value before the first
+        #: fork and each child inherits it, so a pool mid-hand-over is visible as two values
+        #: rather than as nothing at all.
+        self._boot_id = 0
 
     # ------------------------------------------------------------ construction
+
+    def set_boot_id(self, boot_id: int) -> None:
+        """Record the boot id the master stamped, so the handshake can report it.
+
+        Called by ``supervisor._serve_one()`` in the child. Applications do not need this: the
+        master sets it once and every child inherits the value, and a worker with no master
+        leaves it at zero.
+        """
+        self._boot_id = boot_id
 
     @classmethod
     def create(
@@ -440,6 +457,13 @@ class Worker:
                 # `stream_request_body`, and for the sharper reason: an older SDK decodes this as
                 # False and is simply never offered a connection.
                 "websocket": True,
+                # **Which master this child came from.** Zero without a master, which is what a
+                # `worker` backend honestly is: an `exec`ed process has nobody above it to
+                # inherit a boot from. Under a supervisor the value is the master's, stamped
+                # before the fork, so a deployment can tell whether the pool it is talking to
+                # has turned over yet — a pid cannot say that, because a pid changes on every
+                # recycle whether or not the code did.
+                "boot_id": self._boot_id,
             },
         )
 

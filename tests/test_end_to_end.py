@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -31,9 +32,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-# The package itself, for the tests that need no binary: importing it is safe on every platform —
-# `supervisor` only refuses when `serve()` is called, not when it is imported.
-from volucer_worker import supervisor  # noqa: E402
+# The package itself, for the tests that need no binary: importing it is safe on every
+# platform — `supervisor` only refuses when `serve()` is called, not when it is imported.
+from volucer_worker import Worker, protocol, supervisor
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
 WORKER = SDK_ROOT / "examples" / "wsgi_app.py"
@@ -319,6 +320,477 @@ if __name__ == "__main__":
     note("ready")
     supervisor.serve(relay, handler, children=2)
 '''
+
+#: A master that reports the boot it stamped, and notes when it drains.
+#:
+#: Started either by volucer (`command`, which exports `VOLUCER_RELAY_SOCKET`) or directly by a
+#: test (which passes the relay as an argument), so the same fixture proves both halves: that a
+#: successor's `rename` publishes the path, and that the predecessor notices and drains with no
+#: signal at all.
+#:
+#: The boot id is logged because it is otherwise invisible: a `HELLO_ACK` only ever reports the
+#: boot of whichever master the relay last led to, so a hand-over cannot be observed from a
+#: handshake
+#: alone. The handler reports it in the body as well, which is what makes "a *different* master
+#: answered" assertable from outside the process.
+HANDOVER_SUPERVISOR = '''\
+"""An `attach` master: log the boot id, serve, and drain when a successor takes the relay."""
+
+import os
+import sys
+import threading
+import time
+
+sys.path.insert(0, {sdk!r})
+
+from volucer_worker import Response, supervisor  # noqa: E402
+
+log = sys.argv[1]
+# Absent when volucer started this process: the address then arrives in `VOLUCER_RELAY_SOCKET`,
+# which is the form a deployment uses — one copy of the address instead of two that can drift.
+relay = sys.argv[2] if len(sys.argv) > 2 else None
+
+
+def note(line):
+    # Appended, never buffered: a forked child would otherwise re-emit whatever the master had
+    # buffered, and the pid is part of every line because two masters write to this one file.
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()) + " " + line + "\\n")
+
+
+def handler(request, worker):
+    # The child reports the stamp it inherited, which is the master's — read from the module the
+    # master stamped before the fork. So the body itself says which master answered.
+    return Response.text(
+        "boot=" + str(supervisor.boot_id()) + " pid=" + str(os.getpid()) + " uri=" + request.uri
+    )
+
+
+def watch():
+    while supervisor.boot_id() == 0:
+        time.sleep(0.01)
+    note("boot " + str(supervisor.boot_id()))
+
+
+if __name__ == "__main__":
+    note("started " + str(os.getpid()))
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        supervisor.serve(relay, handler, children=2)
+    finally:
+        note("drained")
+'''
+
+
+def master_boots(log: Path) -> list[int]:
+    """Every `boot` line in a masters' log, in the order the masters stamped them."""
+    boots = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        if " boot " in line:
+            boots.append(int(line.rsplit(" ", 1)[1]))
+    return boots
+
+
+def body_field(body: bytes, name: str) -> str:
+    """One `name=value` field out of a handler's plain-text body."""
+    for part in body.decode(errors="replace").split():
+        key, _, value = part.partition("=")
+        if key == name:
+            return value
+    raise AssertionError(f"no {name!r} in {body!r}")
+
+
+@unittest.skipUnless(
+    hasattr(os, "fork") and hasattr(socket, "AF_UNIX"),
+    "the hand-over needs os.fork() and AF_UNIX",
+)
+class MasterHandoverTest(unittest.TestCase):
+    """Two masters, one relay path, no server and no signals — the SDK's half of a hand-over.
+
+    Deliberately server-free, so it runs anywhere with `fork` and `AF_UNIX`. What it proves is
+    exactly the part the SDK owns, and every clause of it is a defect that was found in a real
+    deployment:
+
+    * the path is never absent, because the socket is bound under a temporary name and `rename`d
+      onto it — so a dial between the two never fails with "no such file";
+    * the predecessor *notices* the takeover at its next accept-loop wake and drains itself,
+      with nobody sending it a signal;
+    * the predecessor leaves the path alone on exit, because the path is the successor's now.
+
+    The failure these guard against is silent: a hand-over that looks complete, with a relay
+    nobody is listening on behind it.
+    """
+
+    def setUp(self) -> None:
+        self.root = tempfile.TemporaryDirectory(prefix="volucer-handover-")
+        self.dir = Path(self.root.name)
+        self.log = self.dir / "masters.log"
+        self.relay_path = self.dir / "relay.sock"
+        self.relay = "unix:" + self.relay_path.as_posix()
+        self.script = self.dir / "master.py"
+        self.script.write_text(HANDOVER_SUPERVISOR.format(sdk=str(SDK_ROOT)), encoding="utf-8")
+        self.processes: list[subprocess.Popen] = []
+
+    def tearDown(self) -> None:
+        for process in self.processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+        self.root.cleanup()
+
+    def start(self) -> subprocess.Popen:
+        process = subprocess.Popen(
+            [sys.executable, str(self.script), str(self.log), self.relay],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.processes.append(process)
+        return process
+
+    def wait_for(self, needle: str, process: subprocess.Popen | None = None) -> None:
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if self.log.is_file() and needle in self.log.read_text(encoding="utf-8"):
+                return
+            if process is not None and process.poll() is not None:
+                _, err = process.communicate(timeout=5)
+                raise AssertionError(
+                    f"a master exited before saying {needle!r}:\n{err.decode(errors='replace')}"
+                )
+            time.sleep(0.02)
+        raise AssertionError(
+            f"no master ever said {needle!r}:\n"
+            + (self.log.read_text(encoding="utf-8") if self.log.is_file() else "<no log>")
+        )
+
+    def exchange(self, path: str = "/probe") -> bytes:
+        """One request over the relay path, as the server would send it."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(10)
+            connection.connect(str(self.relay_path))
+            frames = _hello_and_request(path)
+            connection.sendall(frames)
+            return _read_body(connection)
+
+    def test_a_successor_takes_the_relay_and_the_predecessor_drains_by_itself(self) -> None:
+        predecessor = self.start()
+        self.wait_for(" boot ")
+
+        first = self.exchange("/before")
+        predecessor_boot = int(body_field(first, "boot"))
+        self.assertGreater(predecessor_boot, 0, "a master stamps a real boot time")
+        self.assertTrue(self.relay_path.exists())
+
+        # --- the hand-over, with no signal and no server involved ---
+        successor = self.start()
+        deadline = time.time() + 20
+        while time.time() < deadline and len(master_boots(self.log)) < 2:
+            time.sleep(0.02)
+        self.assertEqual(2, len(master_boots(self.log)), "both masters stamped a boot")
+
+        # The predecessor drained on its own, which is the accept loop noticing the path no
+        # longer leads to it. Nothing signalled it: this test sends no signal at all.
+        predecessor.wait(timeout=20)
+        self.assertEqual(
+            0,
+            predecessor.returncode,
+            "the predecessor exited cleanly:\n"
+            + predecessor.stderr.read().decode(errors="replace"),
+        )
+
+        successor_boot = max(master_boots(self.log))
+        self.assertGreater(successor_boot, predecessor_boot, "the successor's boot is newer")
+
+        # And the relay leads to the successor: the drained predecessor did not unlink a path
+        # that is no longer its own.
+        self.assertTrue(
+            self.relay_path.exists(), "the predecessor left the successor's socket alone"
+        )
+        after = self.exchange("/after")
+        self.assertEqual(str(successor_boot), body_field(after, "boot"))
+        self.assertNotEqual(
+            body_field(first, "pid"),
+            body_field(after, "pid"),
+            "a different master's child answered, which is what a deploy has to change",
+        )
+
+        successor.kill()
+        successor.wait(timeout=10)
+
+    def test_sigusr2_drains_the_master_without_a_successor(self) -> None:
+        """`SIGUSR2` is what a service manager sends after a successor is already listening.
+
+        Asserted separately from the takeover because it is a different mechanism reaching the
+        same decision: the predecessor must stop accepting and exit, and it must still remove
+        its own path, since nobody took it over. A master that ignored the signal would leave
+        two of them, and one that treated it as "somebody else owns the path"
+        would leave a relay behind with nobody listening on it.
+        """
+        master = self.start()
+        self.wait_for(" boot ")
+        self.exchange("/alive")
+        self.assertTrue(self.relay_path.exists())
+
+        master.send_signal(signal.SIGUSR2)
+        master.wait(timeout=20)
+        self.assertEqual(
+            0,
+            master.returncode,
+            "a signalled drain is a clean exit:\n"
+            + master.stderr.read().decode(errors="replace"),
+        )
+        self.assertIn("drained", self.log.read_text(encoding="utf-8"))
+        self.assertFalse(
+            self.relay_path.exists(),
+            "with no successor, the master still owns the path and still removes it",
+        )
+
+    def test_sighup_is_answered_with_guidance_rather_than_ignored(self) -> None:
+        """`SIGHUP` belongs to volucer, not to a master, and saying so is the useful answer.
+
+        The default disposition for `SIGHUP` is *terminate*, so a master that left it alone
+        would die on a signal aimed at the server — and a master that silenced it would leave
+        an operator believing the application had reloaded. Both are worse than one line on
+        stderr.
+        """
+        master = self.start()
+        self.wait_for(" boot ")
+
+        master.send_signal(signal.SIGHUP)
+        time.sleep(0.3)
+        self.assertIsNone(master.poll(), "SIGHUP did not kill the master")
+
+        # And the advice names the signal that does work on a master.
+        master.send_signal(signal.SIGUSR2)
+        master.wait(timeout=20)
+        err = master.stderr.read().decode(errors="replace")
+        self.assertIn("SIGHUP ignored", err)
+        self.assertIn("USR2", err)
+
+
+def _hello_and_request(uri: str) -> bytes:
+    """The frames a server sends: HELLO, then one REQUEST with no body."""
+    hello = protocol.json_bytes({"protocol_version": 1})
+    request = protocol.json_bytes(
+        {
+            "method": "GET",
+            "uri": uri,
+            "protocol": "HTTP/1.1",
+            "headers": [["host", "example.test"]],
+            "remote_addr": "127.0.0.1",
+            "body_len": 0,
+            "script_filename": "/srv/app.py",
+            "https": False,
+        }
+    )
+    return protocol.Frame(protocol.HELLO, 0, hello).encode() + protocol.Frame(
+        protocol.REQUEST, 1, request
+    ).encode()
+
+
+def _read_body(connection: socket.socket) -> bytes:
+    """Read frames until END, returning the RESPONSE body.
+
+    The reading half of :class:`Worker` is reused rather than reimplemented: it already skips
+    `LOG`, `METRIC` and `EVENT` — frames an application may emit at any time and which carry no
+    request id, so a hand-written reader that treated one as the response would fail only when
+    the application happened to log.
+    """
+    worker = Worker.create(
+        connection.makefile("rb", buffering=0),
+        connection.makefile("wb", buffering=0),
+    )
+    body = b""
+    while True:
+        header = worker.read_header()
+        if header is None:
+            raise AssertionError("the master closed the connection before answering")
+        payload = worker.read_payload(header)
+        if header.message_type == protocol.RESPONSE:
+            body = b""
+        elif header.message_type == protocol.BODY and header.request_id == 1:
+            body += payload
+        elif header.message_type == protocol.END:
+            return body
+        elif header.message_type == protocol.ERROR:
+            raise AssertionError(f"the worker reported an error: {payload!r}")
+
+
+@unittest.skipUnless(
+    should_run(volucer_binary() is not None, e2e_required()) and hasattr(os, "fork"),
+    "the hand-over needs os.fork() and a real server; set VOLUCER_BIN and run on Unix",
+)
+class HandoverEndToEndTest(unittest.TestCase):
+    """`volucer workers restart` deploys an `attach` pool by handing it to a successor master.
+
+    This is the deployment the mechanism exists for, and it is the one figure `boot_id` was
+    added for: an `attach` worker is a *copy* of its master, so restarting children runs the
+    same code.
+    Only a new master runs new code, and only `boot_id` can prove that one did.
+
+    The successor is started by volucer (through `command`), not by this test, so the whole path
+    is covered: volucer spawns the master, the SDK publishes the relay, volucer re-dials the
+    slots, and the sweep compares the reported `boot_id`s to decide whether it rolled.
+    """
+
+    server: subprocess.Popen | None = None
+    port = 0
+    status = 0
+    root: tempfile.TemporaryDirectory | None = None
+    log = Path()
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        binary = volucer_binary()
+        if binary is None:
+            raise AssertionError(
+                "VOLUCER_E2E=1 but no volucer binary was found; set VOLUCER_BIN"
+            )
+        cls.root = tempfile.TemporaryDirectory(prefix="volucer-py-roll-")
+        root = Path(cls.root.name)
+        (root / "app.py").write_text("# served by the attached worker\n", encoding="utf-8")
+
+        cls.log = root / "masters.log"
+        cls.relay_path = root / "relay.sock"
+        cls.port = free_port()
+        cls.status = free_port()
+
+        script = root / "master.py"
+        script.write_text(HANDOVER_SUPERVISOR.format(sdk=str(SDK_ROOT)), encoding="utf-8")
+
+        config = root / "volucer.toml"
+        config.write_text(
+            "\n".join(
+                [
+                    "[server]",
+                    'default_backend = "py"',
+                    f'http = "127.0.0.1:{cls.port}"',
+                    f'document_root = "{root.as_posix()}"',
+                    'front_controller = "app.py"',
+                    'script_extensions = ["py"]',
+                    "",
+                    "[status]",
+                    f'listen = "127.0.0.1:{cls.status}"',
+                    'allow = ["workers.list", "workers.restart"]',
+                    "",
+                    "[backends.py]",
+                    'kind = "attach"',
+                    f'relay = "unix:{cls.relay_path.as_posix()}"',
+                    "workers = 2",
+                    # No `relay` on the command: volucer exports `VOLUCER_RELAY_SOCKET`,
+                    # which the master reads, so the address is written once.
+                    f'command = "{sys.executable} {script} {cls.log}"',
+                    "max_requests = 1000",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        cls.config = config
+        cls.server = subprocess.Popen(
+            [binary, "serve", "--config", str(config)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        cls.wait_for_http()
+
+    @classmethod
+    def wait_for_http(cls) -> None:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                http_get(cls.port, "/health")
+                return
+            except OSError:
+                if cls.server.poll() is not None:
+                    out, err = cls.server.communicate(timeout=5)
+                    raise AssertionError(
+                        "the server exited before answering:\n"
+                        + out.decode(errors="replace")
+                        + err.decode(errors="replace")
+                    )
+                time.sleep(0.05)
+        cls.server.kill()
+        out, err = cls.server.communicate(timeout=10)
+        raise AssertionError(
+            "the server never answered within 60s\n"
+            f"--- config ---\n{cls.config.read_text(encoding='utf-8')}\n"
+            f"--- masters log ---\n{cls.masters()}\n"
+            f"--- stdout ---\n{out.decode(errors='replace')}\n"
+            f"--- stderr ---\n{err.decode(errors='replace')}"
+        )
+
+    @classmethod
+    def masters(cls) -> str:
+        return cls.log.read_text(encoding="utf-8") if cls.log.is_file() else "<no log>"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.server is not None and cls.server.poll() is None:
+            cls.server.terminate()
+            try:
+                cls.server.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                cls.server.kill()
+                cls.server.wait(timeout=5)
+        if cls.root is not None:
+            cls.root.cleanup()
+
+    def test_a_restart_hands_the_pool_to_a_newer_master(self) -> None:
+        # Before the roll: volucer started exactly one master, and the pool answers from it.
+        status, _, body = http_get(self.port, "/before")
+        self.assertEqual(200, status, body)
+        before = int(body_field(body, "boot"))
+        self.assertGreater(before, 0, "the master volucer started stamped a boot id")
+        self.assertTrue(
+            self.relay_path.exists(), "the master published the relay it was told to"
+        )
+
+        # --- the deployment: `volucer workers restart`, which is what a deploy script runs ---
+        rolled = self.roll()
+
+        # The sweep reports `replaced` rather than `stale`, which is the difference between "a
+        # new master answered" and "the same one did again". Volucer's exit status is the
+        # deploy's own answer, so it is asserted rather than parsed out of the sentence.
+        self.assertEqual(
+            0,
+            rolled.returncode,
+            "the roll finished in one pass:\n" + rolled.stdout.decode(errors="replace"),
+        )
+        self.assertIn("replaced", rolled.stdout.decode(errors="replace"))
+
+        bots = master_boots(self.log)
+        self.assertGreaterEqual(len(bots), 2, f"a successor master booted:\n{self.masters()}")
+
+        # And the answer to the question `boot_id` exists for: the pool now runs a *newer*
+        # master, so a child forked after this point runs whatever code that master loaded.
+        status, _, body = http_get(self.port, "/after")
+        self.assertEqual(200, status, body)
+        after = int(body_field(body, "boot"))
+        self.assertGreater(
+            after, before, f"the pool is still on the old master:\n{self.masters()}"
+        )
+
+        # The path is still the successor's: the retired predecessor did not unlink it on the
+        # way out, which is the bug that leaves a finished roll behind a dead relay.
+        self.assertTrue(self.relay_path.exists(), "the relay survived the hand-over")
+
+    def roll(self) -> subprocess.CompletedProcess:
+        """`volucer workers restart`, driven through the status route like a deploy script.
+
+        The same code path a signal reaches, and the one a pipeline can actually assert on: the
+        command's exit status distinguishes a finished roll from one that left slots behind.
+        """
+        return subprocess.run(
+            [
+                volucer_binary(),
+                "workers",
+                "restart",
+                "--config",
+                str(self.config),
+            ],
+            capture_output=True,
+            timeout=120,
+        )
 
 
 @unittest.skipUnless(
@@ -629,6 +1101,184 @@ class RelayResolutionTest(unittest.TestCase):
                 supervisor.serve(None, lambda request, worker: None)
             self.assertIn(supervisor.RELAY_ENV, str(caught.exception))
             listen.assert_not_called()
+
+
+class RelayPublicationTest(unittest.TestCase):
+    """``listen()`` must never leave the configured path absent, and never delete a live one.
+
+    Two deployment bugs come from doing it the obvious way, and both are hand-over bugs rather
+    than tidiness. ``unlink(path)`` before the bind means a cold-starting successor deletes the
+    socket a *running* master owns; an unconditional ``unlink(path)`` on the way out means a
+    drained predecessor deletes its successor's. The fix in both directions is to bind a
+    temporary name and ``rename()`` it into place, which is atomic and which a live listener
+    survives — its inode stays reachable through the descriptors it already holds.
+
+    No ``fork`` is needed for any of this, only the ``AF_UNIX`` transport, so the class is gated
+    on that rather than on the platform: the property under test is the rename.
+    """
+
+    def setUp(self) -> None:
+        self.root = tempfile.TemporaryDirectory(prefix="volucer-listen-")
+        self.path = Path(self.root.name) / "relay.sock"
+        self.relay = "unix:" + str(self.path)
+
+    def tearDown(self) -> None:
+        self.root.cleanup()
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "no AF_UNIX on this platform")
+    def test_a_stale_file_is_replaced_rather_than_refused(self) -> None:
+        # What a crashed run leaves behind. The old `unlink` existed for this, and the rename
+        # has to keep doing it — otherwise a supervisor could not restart after a crash.
+        self.path.write_text("not a socket", encoding="utf-8")
+
+        listener = supervisor.listen(self.relay)
+        try:
+            self.assertTrue(self.path.exists(), "the relay exists under its configured name")
+            self.assertFalse(
+                Path(f"{self.path}.{os.getpid()}.new").exists(),
+                "the temporary name it was bound to is gone, so the rename left nothing behind",
+            )
+        finally:
+            listener.close()
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "no AF_UNIX on this platform")
+    def test_a_successor_publishes_the_same_path_without_disturbing_the_predecessor(
+        self,
+    ) -> None:
+        first = supervisor.listen(self.relay)
+        first_inode = os.stat(self.path).st_ino
+
+        # The successor. Same path, and the predecessor's listener stays open — which is
+        # exactly the shape of a hand-over.
+        second = supervisor.listen(self.relay)
+        second_inode = os.stat(self.path).st_ino
+
+        try:
+            self.assertNotEqual(
+                first_inode,
+                second_inode,
+                "the successor is a genuinely different socket, not the same node rebound",
+            )
+            self.assertNotEqual(
+                supervisor._inode_of(self.relay),
+                first_inode,
+                "the path leads to the successor now, so reading it again sees a change",
+            )
+
+            # The path now leads to the successor, and a dial reaches it.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as dialled:
+                dialled.settimeout(2)
+                dialled.connect(str(self.path))
+                accepted, _ = second.accept()
+                accepted.close()
+
+            # The predecessor still owns a live listener on its own inode. Nothing was queued
+            # on it, because nothing dialled that inode — which is why a drain drops no request
+            # rather than merely finishing quickly.
+            first.settimeout(0.05)
+            with self.assertRaises((TimeoutError, socket.timeout)):
+                first.accept()
+        finally:
+            first.close()
+            second.close()
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "no AF_UNIX on this platform")
+    def test_closing_a_listener_leaves_the_path_for_whoever_owns_it_next(self) -> None:
+        # Only `serve()`'s teardown removes the path, and then only while it is still its own.
+        # Asserted separately so the "does it remove the relay" question stays answered in one
+        # place: the hand-over test above asserts the precondition of that rule, not the rule.
+        listener = supervisor.listen(self.relay)
+        listener.close()
+        self.assertTrue(self.path.exists())
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "no AF_UNIX on this platform")
+    def test_listening_never_unlinks_the_configured_path(self) -> None:
+        """The successor must not delete the socket a *running* predecessor is serving from.
+
+        Observed rather than inferred: `os.unlink` is instrumented for the duration of one
+        `listen()`, and the configured path is never among the names passed to it. That is a
+        stronger statement than "the path exists afterwards", because the unlink and the bind
+        are two syscalls — a path that is deleted and immediately rebound exists again, and
+        every dial in between fails with `ENOENT`. That gap is exactly the defect `rename(2)`
+        removes, and only an assertion about *what was unlinked* can see it.
+
+        The temporary name, by contrast, is unlinked: a leftover from a crashed process whose
+        pid was reused is not ours and nothing is listening on it.
+        """
+        real_unlink = os.unlink
+        removed: list[str] = []
+
+        def recording_unlink(target: str | os.PathLike[str]) -> None:
+            removed.append(os.fspath(target))
+            real_unlink(target)
+
+        with mock.patch.object(supervisor.os, "unlink", recording_unlink):
+            listener = supervisor.listen(self.relay)
+        try:
+            self.assertTrue(
+                self.path.exists(), "the relay is published under its configured name"
+            )
+        finally:
+            listener.close()
+
+        self.assertNotIn(
+            str(self.path),
+            removed,
+            "the configured path was unlinked during listen(), which is the hand-over gap: a "
+            "successor would delete the socket its predecessor is still serving from",
+        )
+        self.assertIn(
+            f"{self.path}.{os.getpid()}.new",
+            removed,
+            "the temporary name is ours to remove, and a stale one must not block the bind",
+        )
+
+    def test_a_tcp_relay_has_no_inode_and_no_path(self) -> None:
+        # `None` is the answer that makes the ownership comparison vacuous for `host:port`,
+        # where a successor binds its own socket and the two cannot collide.
+        self.assertIsNone(supervisor._inode_of("127.0.0.1:2114"))
+
+    def test_a_vanished_path_reads_as_none_rather_than_raising(self) -> None:
+        # Between a successor's unlink of its temporary name and nobody having renamed yet,
+        # the path can be legitimately absent. Raising there would crash a draining master.
+        self.assertIsNone(
+            supervisor._inode_of("unix:" + str(Path(self.root.name) / "gone.sock"))
+        )
+
+
+class BootIdTest(unittest.TestCase):
+    """The stamp a master shares with its children, and what an unstamped worker reports.
+
+    ``0`` is not a boot time and the server is careful not to treat it as one: it reports the
+    slot as *unknown*. Treating it as a timestamp would make every worker on an SDK that
+    predates the field look like the oldest in the pool, so a deployment that had never been
+    restarted would read as one that had.
+    """
+
+    def test_an_unstamped_process_reports_zero(self) -> None:
+        with mock.patch.object(supervisor, "_BOOT_ID", 0):
+            self.assertEqual(0, supervisor.boot_id())
+
+    def test_the_stamp_happens_once_and_is_a_time_in_the_past(self) -> None:
+        with mock.patch.object(supervisor, "_BOOT_ID", 0):
+            before = int(round(time.time() * 1000))
+            first = supervisor._boot_id_once()
+            second = supervisor._boot_id_once()
+            after = int(round(time.time() * 1000))
+
+        self.assertEqual(first, second, "a single master stamps exactly one boot")
+        self.assertGreaterEqual(first, before)
+        self.assertLessEqual(first, after, "a time in the past, so two masters can be ordered")
+
+    def test_the_stamp_is_ordered_rather_than_opaque(self) -> None:
+        # The server's readiness gate is `ack.boot_id > threshold`, which a uuid could never
+        # satisfy and an unordered id would satisfy by accident.
+        with mock.patch.object(supervisor, "_BOOT_ID", 0):
+            self.assertGreater(supervisor._boot_id_once(), 0)
+        self.assertTrue(
+            isinstance(supervisor.boot_id(), int),
+            "an int crosses the wire as a JSON number the server decodes into u64",
+        )
 
 
 class GuardTest(unittest.TestCase):

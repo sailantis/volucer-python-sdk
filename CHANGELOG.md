@@ -13,6 +13,21 @@ Available from PyPI when this version is tagged.
 
 ### Added
 
+- **Master hand-over for the `attach` supervisor.** `supervisor.serve()` publishes a `unix:` relay
+  by binding a temporary name and atomically renaming it to the configured path. This lets a
+  successor master take over while the predecessor continues serving; existing connections remain
+  with the predecessor. At its next accept-loop wake, the predecessor detects the replacement and
+  begins draining. On exit, it removes the path only if it still owns it, preserving the
+  successor's socket. `SIGUSR2` requests the same drain. `SIGHUP` and `SIGUSR1` produce a line
+  identifying the process that received them.
+
+- **`boot_id`, and a `supervisor.boot_id()` that stamps it.** A master stamps a unix-millisecond
+  timestamp before its first fork, and every child inherits it and reports it as `boot_id` in
+  `HELLO_ACK`. `Worker.set_boot_id()` is what the supervisor uses; a worker with no master honestly
+  reports `0`. The value is ordered rather than opaque on purpose: a pid changes on every recycle
+  whether or not the code did, so a pool mid-hand-over is visible as two `boot_id`s, and
+  `volucer workers restart` can tell "a new master answered" from "the same one did again".
+
 - **gRPC service support.** `grpc.ServiceDispatcher` registers services by gRPC service name and
   handles calls. It removes request framing, parses the payload using the message class specified
   by the handler method's annotation, frames the reply, and maps failures to gRPC status codes.
@@ -45,6 +60,14 @@ Available from PyPI when this version is tagged.
   message and verifies that the status is returned in the trailers.
 
 ### Fixed
+
+- **The `attach` supervisor could delete a live relay, and could not be handed over.** `listen()`
+  unlinked the configured path before binding, which deleted the socket a *running* predecessor was
+  serving from, and `serve()`'s teardown unlinked it unconditionally, which deleted a *successor's*
+  socket on a drained master's way out. Both are fixed by binding a temporary name and renaming it
+  into place, and by removing the path only while it is still ours. `SIGUSR2` and `SIGUSR1` on a
+  master are now handled too: the first drains, the second is answered rather than terminating a
+  process whose access log volucer owns.
 
 - **A handler whose annotations cannot be resolved now binds through the service descriptor.**
   `typing.get_type_hints` raises for a message class imported only under `TYPE_CHECKING`, and finds

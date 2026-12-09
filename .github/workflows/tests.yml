@@ -30,8 +30,14 @@ jobs:
           # `test_grpc` and `test_grpc_wire` are here, not in `e2e`: the dispatcher's status
           # mapping and the loop's reply shape need no server, and they are the tests that would
           # have caught the README's broken `GrpcResponse` example.
+          #
+          # `test_end_to_end` is run here *and* in `e2e`, on purpose. Without a binary its end-to-end
+          # classes skip, but `RelayPublicationTest` and `BootIdTest` need no server -- they are the
+          # ones that catch an `attach` supervisor deleting a live relay, which is a deployment bug
+          # that only shows up as "the relay is gone". Running the module here is what keeps them in
+          # the matrix on every Python version.
           python -m unittest tests.test_wire_format tests.test_worker tests.test_wsgi tests.test_rpc \
-            tests.test_grpc tests.test_grpc_wire -v
+            tests.test_grpc tests.test_grpc_wire tests.test_end_to_end -v
 
   # The end-to-end suite drives a real server, so it is its own job: a build failure is then
   # reported as itself, and -- the reason it moved out of `test` -- it cannot be gated off by
@@ -94,6 +100,12 @@ jobs:
           }
           # `test_grpc_end_to_end` is the other half: a real gRPC call, a `protoc`-generated
           # message, and the status read out of the trailer section where gRPC puts it.
+          #
+          # `test_end_to_end` carries the two hand-over classes here: `MasterHandoverTest` proves the
+          # SDK's half with two real masters and no server at all, and `HandoverEndToEndTest` drives
+          # `volucer workers restart` over an `attach` pool with a `command`, which is the deployment
+          # the whole mechanism exists for. Both need `fork` and `AF_UNIX`, so they run here and not
+          # on the Windows developer machine.
           VOLUCER_BIN="$PWD/volucer/target/debug/volucer" \
           VOLUCER_E2E=1 \
           python -m unittest tests.test_end_to_end tests.test_grpc_end_to_end -v
