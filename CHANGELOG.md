@@ -9,7 +9,13 @@ unreleased is not installed by anyone until the tag exists.
 
 ## [Unreleased]
 
-Available from PyPI when this version is tagged.
+Nothing yet.
+
+## [0.4.0] - 2026-12-09
+
+Installed by `pip install volucer-worker` from this tag. A **minor** release: an
+`attach` pool can now be deployed by handing its relay to a successor master, and the
+supervisor no longer deletes a relay that is not its own.
 
 ### Added
 
@@ -27,6 +33,29 @@ Available from PyPI when this version is tagged.
   reports `0`. The value is ordered rather than opaque on purpose: a pid changes on every recycle
   whether or not the code did, so a pool mid-hand-over is visible as two `boot_id`s, and
   `volucer workers restart` can tell "a new master answered" from "the same one did again".
+
+### Fixed
+
+- **The `attach` supervisor could delete a live relay, and could not be handed over.** `listen()`
+  unlinked the configured path before binding, which deleted the socket a *running* predecessor was
+  serving from, and `serve()`'s teardown unlinked it unconditionally, which deleted a *successor's*
+  socket on a drained master's way out. Both are fixed by binding a temporary name and renaming it
+  into place, and by removing the path only while it is still ours. `SIGUSR2` and `SIGUSR1` on a
+  master are now handled too: the first drains, the second is answered rather than terminating a
+  process whose access log volucer owns.
+
+- **A handler whose annotations cannot be resolved now binds through the service descriptor.**
+  `typing.get_type_hints` raises for a message class imported only under `TYPE_CHECKING`, and finds
+  nothing for one whose module-level name was rebound away -- both read correctly to a type checker
+  and neither was registrable. The dispatcher now falls back to the `ServiceDescriptor` the generated
+  module registered, which needs protobuf and changes nothing for a handler whose annotations resolve.
+
+## [0.3.0] - 2026-12-09
+
+Installed by `pip install volucer-worker` from this tag. A **minor** release: gRPC
+services over the worker protocol, and server-owned WebSockets.
+
+### Added
 
 - **gRPC service support.** `grpc.ServiceDispatcher` registers services by gRPC service name and
   handles calls. It removes request framing, parses the payload using the message class specified
@@ -60,20 +89,6 @@ Available from PyPI when this version is tagged.
   message and verifies that the status is returned in the trailers.
 
 ### Fixed
-
-- **The `attach` supervisor could delete a live relay, and could not be handed over.** `listen()`
-  unlinked the configured path before binding, which deleted the socket a *running* predecessor was
-  serving from, and `serve()`'s teardown unlinked it unconditionally, which deleted a *successor's*
-  socket on a drained master's way out. Both are fixed by binding a temporary name and renaming it
-  into place, and by removing the path only while it is still ours. `SIGUSR2` and `SIGUSR1` on a
-  master are now handled too: the first drains, the second is answered rather than terminating a
-  process whose access log volucer owns.
-
-- **A handler whose annotations cannot be resolved now binds through the service descriptor.**
-  `typing.get_type_hints` raises for a message class imported only under `TYPE_CHECKING`, and finds
-  nothing for one whose module-level name was rebound away -- both read correctly to a type checker
-  and neither was registrable. The dispatcher now falls back to the `ServiceDescriptor` the generated
-  module registered, which needs protobuf and changes nothing for a handler whose annotations resolve.
 
 - **`GrpcResponse` is accepted as a handler return value.** `Worker.on_grpc()` now uses a gRPC
   response normalizer: `GrpcResponse` is returned unchanged, `bytes` and `str` are treated as the
@@ -145,6 +160,8 @@ gains a capability the server opts into, and nothing a worker application does c
 First release: the worker protocol, the request/response exchange, the call plane, and the
 attach supervisor.
 
-[Unreleased]: https://github.com/sailantis/volucer-python-sdk/compare/v0.2.0...main
+[Unreleased]: https://github.com/sailantis/volucer-python-sdk/compare/v0.4.0...main
+[0.4.0]: https://github.com/sailantis/volucer-python-sdk/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/sailantis/volucer-python-sdk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sailantis/volucer-python-sdk/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sailantis/volucer-python-sdk/releases/tag/v0.1.0

@@ -36,7 +36,7 @@ from .worker import Worker, real_stdout, runtime, socket_address, unix_path
 from .rpc import Rpc, WebSocketClient
 from . import supervisor, wsgi
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "Job",
