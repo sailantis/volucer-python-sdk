@@ -504,6 +504,28 @@ Worker.connect().run_grpc(dispatcher)
 Handlers are resolved once during registration. Methods that do not match the required signature
 are skipped, allowing service classes to include helper methods.
 
+Annotations are the primary source of the schema. When they cannot be read at runtime — a message
+class imported only under `TYPE_CHECKING`, or one whose module-level name is rebound away — the
+dispatcher falls back to the **service descriptor** the generated module already registered:
+
+```python
+from __future__ import annotations
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from greeter_pb2 import HelloReply, HelloRequest
+
+
+class Greeter:
+    def SayHello(self, ctx, request: HelloRequest) -> HelloReply:
+        from greeter_pb2 import HelloReply as Reply
+        return Reply(message="Hello")
+```
+
+The fallback needs protobuf, because it is protobuf's descriptor it reads. It never changes the
+default path: a handler whose annotations resolve is bound from those annotations, with or without a
+protobuf runtime installed.
+
 ### Registration from a file
 
 `grpc_services.py` in the project root can hold the registrations instead, which is what a framework

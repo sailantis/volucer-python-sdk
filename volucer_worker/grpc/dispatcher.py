@@ -63,7 +63,7 @@ class ServiceDispatcher:
             segment, which is the ``.proto`` file's ``package`` plus ``service``.
         """
         instance = self._resolve(handler)
-        methods = self._methods_of(instance)
+        methods = self._methods_of(instance, service)
 
         if not methods:
             raise ValueError(
@@ -149,12 +149,16 @@ class ServiceDispatcher:
         return handler
 
     @staticmethod
-    def _methods_of(handler: object) -> dict[str, ServiceMethod]:
-        """Collect a handler's RPC methods, keyed by the name a call path uses."""
+    def _methods_of(handler: object, service: str) -> dict[str, ServiceMethod]:
+        """Collect a handler's RPC methods, keyed by the name a call path uses.
+
+        ``service`` is passed so a method whose annotations cannot be resolved can fall back to the
+        descriptor the application loaded -- see :meth:`ServiceMethod.from_method`.
+        """
         methods: dict[str, ServiceMethod] = {}
 
         for name in dir(handler):
-            rpc = ServiceMethod.from_method(handler, name)
+            rpc = ServiceMethod.from_method(handler, name, service)
             if rpc is not None:
                 methods[name] = rpc
 

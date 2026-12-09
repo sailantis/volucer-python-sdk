@@ -84,13 +84,21 @@ class ServiceMethod:
         return reply
 
     @classmethod
-    def from_method(cls, handler: object, name: str) -> "ServiceMethod | None":
+    def from_method(
+        cls, handler: object, name: str, service: str | None = None
+    ) -> "ServiceMethod | None":
         """Bind one bound method, or return ``None`` if it is not an RPC method.
 
-        An attribute that is not callable, is private, or raises while its type hints are resolved
-        is not an RPC method. Resolving hints executes whatever ``get_type_hints`` needs, and a
-        handler naming a class nobody installed is not a method to register -- the same treatment
-        any other unsuitable signature gets.
+        An attribute that is not callable, is private, or whose annotations cannot be read is not an
+        RPC method -- the same treatment any other unsuitable signature gets.
+
+        **Annotations first, the descriptor second.** Annotations are what a type checker and an IDE
+        read, and resolving them needs no protobuf runtime. But they are not always available: a
+        ``TYPE_CHECKING``-only import raises at resolution, and a name imported and then rebound simply
+        is not there. When annotations fail *and* ``service`` names a service the descriptor pool
+        knows, the schema is taken from the ``.proto`` the application already loaded -- the same
+        source Ruby's dispatcher has no alternative to using. That is a repair rather than a second
+        design: nothing changes for a handler whose annotations resolve.
         """
         if name.startswith("_"):
             return None
@@ -105,20 +113,73 @@ class ServiceMethod:
 
         try:
             parameters = list(inspect.signature(func).parameters.values())
-            if len(parameters) != ARITY:
-                return None
-
-            hints = typing.get_type_hints(func)
-        except Exception:  # noqa: BLE001 - an unresolvable annotation disqualifies the method
+        except Exception:  # noqa: BLE001 - a signature that will not inspect is not a method
             return None
 
-        request_class = hints.get(parameters[1].name)
-        reply_class = hints.get("return")
-
-        if not _is_message_class(request_class) or not _is_message_class(reply_class):
+        if len(parameters) != ARITY:
             return None
 
-        return cls(handler, func, name, request_class, reply_class)
+        bound = _from_annotations(handler, func, name, parameters[1].name)
+
+        if bound is not None:
+            return bound
+
+        return _from_descriptor(handler, func, name, service, parameters[1].name)
+
+
+def _from_annotations(
+    handler: object, func: Callable[..., Any], name: str, request_parameter: str
+) -> "ServiceMethod | None":
+    """Bind through type hints, or return ``None`` if they cannot be read."""
+    try:
+        hints = typing.get_type_hints(func)
+    except Exception:  # noqa: BLE001 - an unresolvable annotation is what the descriptor is for
+        return None
+
+    request_class = hints.get(request_parameter)
+    reply_class = hints.get("return")
+
+    if not _is_message_class(request_class) or not _is_message_class(reply_class):
+        return None
+
+    return ServiceMethod(handler, func, name, request_class, reply_class)
+
+
+def _from_descriptor(
+    handler: object,
+    func: Callable[..., Any],
+    name: str,
+    service: str | None,
+    request_parameter: str,
+) -> "ServiceMethod | None":
+    """Bind through the service descriptor, when the annotations were not enough.
+
+    Returns ``None`` rather than raising when protobuf is absent or the service is unknown, so a
+    project that ships no codec keeps working exactly as it did: it simply has no RPC methods to
+    register.
+    """
+    if service is None:
+        return None
+
+    try:
+        from google.protobuf import descriptor_pool, message_factory
+
+        descriptor = descriptor_pool.Default().FindServiceByName(service)
+    except Exception:  # noqa: BLE001 - no protobuf, or no such service: not an RPC method
+        return None
+
+    method = descriptor.methods_by_name.get(name)
+
+    if method is None:
+        return None
+
+    try:
+        request_class = message_factory.GetMessageClass(method.input_type)
+        reply_class = message_factory.GetMessageClass(method.output_type)
+    except Exception:  # noqa: BLE001 - a descriptor with no loaded message class is not bindable
+        return None
+
+    return ServiceMethod(handler, func, name, request_class, reply_class)
 
 
 def _is_message_class(candidate: Any) -> bool:

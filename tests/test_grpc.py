@@ -9,8 +9,11 @@ has only the standard library, by the SDK's own rule).
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from volucer_worker import grpc
 from volucer_worker.grpc import (
@@ -521,6 +524,114 @@ class RealProtobufTest(unittest.TestCase):
 
     def test_an_empty_generated_message_is_a_valid_frame(self) -> None:
         self.assertEqual(b"", self.message_class().SerializeToString())
+
+
+class DescriptorFallbackTest(unittest.TestCase):
+    """Annotations first, the descriptor when they cannot be read.
+
+    These are the two shapes that used to register nothing, or raise while registering: a message
+    class imported only under ``TYPE_CHECKING``, and one whose module-level name is rebound away. Both
+    read perfectly to a type checker, and neither can be resolved at runtime -- so the schema is taken
+    from the ``.proto`` the application already loaded.
+
+    They skip without protobuf, because the fallback *is* the descriptor and a project with no codec
+    has nothing to fall back to. That is also the guarantee they must not break: the annotation path
+    still needs no protobuf, which :class:`tests.test_grpc.RealProtobufTest` and the no-protobuf run
+    both cover.
+    """
+
+    def setUp(self) -> None:
+        try:
+            from google.protobuf import descriptor_pool
+        except ImportError:  # pragma: no cover - CI's unit job has no protobuf
+            self.skipTest("protobuf is not installed")
+
+        self.root = Path(__file__).resolve().parents[1]
+        for candidate in (self.root / "examples" / "gen", self.root / "tests"):
+            if str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate))
+
+        try:
+            # The descriptor pool only knows the service once the generated module has been imported;
+            # requiring it is what registers it, which is what a worker's startup does by loading the
+            # application.
+            import examples.grpc_pb2  # noqa: F401
+        except ImportError:
+            self.skipTest("examples/grpc_pb2.py has not been generated")
+
+        if descriptor_pool.Default().FindServiceByName("greeter.v1.Greeter") is None:
+            self.skipTest("the generated module did not register greeter.v1.Greeter")
+
+    def _register(self, module_name: str, class_name: str) -> tuple[ServiceDispatcher, object]:
+        module = __import__(module_name)
+        dispatcher = make()
+        dispatcher.service("greeter.v1.Greeter", getattr(module, class_name)())
+        return dispatcher, module
+
+    def test_a_type_checking_only_import_binds_through_the_descriptor(self) -> None:
+        dispatcher, _ = self._register("grpc_typing_fixtures", "TypeCheckingOnly")
+
+        self.assertTrue(dispatcher.has("greeter.v1.Greeter"))
+
+        reply = dispatcher.handle(call_request("/greeter.v1.Greeter/SayHello", frame(b"")))
+        self.assertTrue(reply.is_ok, f"status {reply.status} {reply.reason}")
+
+        from examples.grpc_pb2 import HelloReply
+
+        decoded = HelloReply()
+        decoded.ParseFromString(unframe(reply.payload))
+        self.assertIn("TYPE_CHECKING-only", decoded.message)
+
+    def test_a_rebound_name_binds_through_the_descriptor(self) -> None:
+        dispatcher, _ = self._register("grpc_typing_fixtures", "ReboundName")
+
+        self.assertTrue(dispatcher.has("greeter.v1.Greeter"))
+
+        reply = dispatcher.handle(call_request("/greeter.v1.Greeter/SayHello", frame(b"")))
+        self.assertTrue(reply.is_ok, f"status {reply.status} {reply.reason}")
+
+    def test_resolvable_annotations_still_win_over_the_descriptor(self) -> None:
+        """The fallback must not change the default path: an annotated handler uses its annotations.
+
+        Proven by giving the descriptor-visible method a *different* message class than its
+        annotations name -- if the annotations were consulted, the reply is accepted; if the
+        descriptor were, the reply would fail the return-type check.
+        """
+
+        class Annotated:
+            def SayHello(self, ctx: Context, request: RequestMessage) -> ReplyMessage:
+                return ReplyMessage(b"from annotations")
+
+        dispatcher = make()
+        dispatcher.service("greeter.v1.Greeter", Annotated())
+
+        reply = dispatcher.handle(call_request("/greeter.v1.Greeter/SayHello", frame(b"")))
+
+        self.assertTrue(reply.is_ok, f"status {reply.status} {reply.reason}")
+        self.assertEqual(frame(b"from annotations"), reply.payload)
+
+    def test_a_service_the_descriptor_does_not_know_is_still_skipped(self) -> None:
+        class Stub:
+            def SayHello(self, ctx, request: RequestMessage) -> ReplyMessage:
+                return request
+
+        Stub.SayHello.__annotations__ = {"request": "Gone", "return": "Gone"}
+
+        with self.assertRaises(ValueError):
+            make().service("no.such.Service", Stub())
+
+    def test_no_protobuf_means_no_fallback_rather_than_an_error(self) -> None:
+        """With protobuf unavailable, an unresolvable handler is skipped, not fatal."""
+
+        class Unresolvable:
+            def SayHello(self, ctx, request) -> ReplyMessage:
+                return request
+
+        Unresolvable.SayHello.__annotations__ = {"request": "Gone", "return": "Gone"}
+
+        with mock.patch.dict(sys.modules, {"google": None, "google.protobuf": None}):
+            with self.assertRaises(ValueError):
+                make().service("greeter.v1.Greeter", Unresolvable())
 
 
 if __name__ == "__main__":

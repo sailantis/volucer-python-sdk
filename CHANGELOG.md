@@ -46,6 +46,12 @@ Available from PyPI when this version is tagged.
 
 ### Fixed
 
+- **A handler whose annotations cannot be resolved now binds through the service descriptor.**
+  `typing.get_type_hints` raises for a message class imported only under `TYPE_CHECKING`, and finds
+  nothing for one whose module-level name was rebound away -- both read correctly to a type checker
+  and neither was registrable. The dispatcher now falls back to the `ServiceDescriptor` the generated
+  module registered, which needs protobuf and changes nothing for a handler whose annotations resolve.
+
 - **`GrpcResponse` is accepted as a handler return value.** `Worker.on_grpc()` now uses a gRPC
   response normalizer: `GrpcResponse` is returned unchanged, `bytes` and `str` are treated as the
   framed payload, and `None` represents a successful call with no message. Other return types are
