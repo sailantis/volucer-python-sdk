@@ -381,6 +381,7 @@ worker that does not report is one the pool never recycles on memory — see
 | `CONTROL` | Answered by the SDK; `drain` and `shutdown` stop the loop |
 | `PING` / `PONG` | Answered by the SDK |
 | A WebSocket event | `Worker.on_websocket(handler)`, or `Worker.serve_websocket(handler)` for a worker that serves only sockets ? see below |
+| A gRPC call (a `REQUEST` by content type) | `Worker.on_grpc(handler)`, or `Worker.run_grpc(dispatcher)` for a worker that serves only calls — see below |
 
 `Worker.recycle()` asks to be replaced after the current request, which is reported as
 `keep_alive = false` in `END`.
@@ -460,21 +461,113 @@ The backend's `services` must include `websocket` to grant access.
 
 ## gRPC
 
-A gRPC call arrives as an ordinary `REQUEST` whose `content-type` is `application/grpc…`,
-and its outcome travels in the reply's trailer section rather than in the HTTP status. The
-SDK exposes that as `volucer_worker.grpc`:
+A gRPC call arrives as a `REQUEST` with a `content-type` beginning with `application/grpc`. Its
+status is returned in the response trailers rather than the HTTP status. Volucer routes the
+`/pkg.Service/Method` path and passes the framed message to the worker, then places the worker's
+`grpc-status` header in the response trailers. The application defines the schema; the SDK provides
+the transport.
+
+### Registering services
+
+A service is a class with methods shaped `(ctx, request) -> reply`. Annotate `request` and `reply`
+with their message classes; the dispatcher reads these annotations and requires no interface:
+
+```python
+from volucer_worker import Worker, grpc
+from volucer_worker.grpc import Context
+
+from greeter_pb2 import HelloReply, HelloRequest
+
+
+class Greeter:
+    def SayHello(self, ctx: Context, request: HelloRequest) -> HelloReply:
+        if request.name == "":
+            raise grpc.GrpcStatusException.invalid_argument("name must not be empty")
+
+        trace = ctx.metadata_value("x-trace-id") or "none"
+        return HelloReply(message=f"Hello {request.name} (trace={trace})")
+
+
+dispatcher = grpc.ServiceDispatcher(resolver=lambda cls: cls())
+dispatcher.service("greeter.v1.Greeter", Greeter)
+
+Worker.connect().run_grpc(dispatcher)
+```
+
+`ServiceDispatcher` accepts two callbacks used by framework integrations:
+
+- **`resolver`** creates a handler instance from its class. This example uses the constructor;
+  framework integrations can pass their container to resolve handlers and their dependencies.
+- **`report`** receives unexpected failures. It defaults to stderr because gRPC responses expose
+  the status code rather than the exception details.
+
+Handlers are resolved once during registration. Methods that do not match the required signature
+are skipped, allowing service classes to include helper methods.
+
+### Registration from a file
+
+`grpc_services.py` in the project root can hold the registrations instead, which is what a framework
+integration uses:
+
+```python
+# grpc_services.py
+from greeter_service import Greeter
+
+def register(rpc):
+    rpc.service("greeter.v1.Greeter", Greeter)
+```
+
+```python
+dispatcher = grpc.load(grpc.ServiceDispatcher(resolver=lambda cls: cls()), project_root)
+```
+
+If the file is absent, `grpc.load()` returns the dispatcher unchanged; calls to unregistered services
+then receive `UNIMPLEMENTED`. This allows a worker serving both protocols to run without a
+registration file. If the file exists but does not define a callable, loading fails at startup.
+
+### Outcomes
+
+A handler sets the status returned to the client by raising `GrpcStatusException`. Other exceptions
+are reported through `report` and mapped to `INTERNAL`; their messages are not included in the
+response:
+
+```python
+raise grpc.GrpcStatusException.permission_denied("not your tenant")
+raise grpc.GrpcStatusException.not_found("no such key")
+```
+
+Each of the 17 status codes has a constructor. Use `grpc.NOT_FOUND` (or `grpc.status.NOT_FOUND`) to
+get the numeric code when constructing a `GrpcResponse` directly.
+
+The dispatcher returns status responses for unregistered services or methods (`UNIMPLEMENTED`,
+including the registered names) and bodies that do not contain exactly one framed message
+(`INVALID_ARGUMENT`). A failed gRPC call still uses HTTP 200; its outcome is reported in the
+trailers.
+
+### Serving calls by hand
+
+Use `Worker.on_grpc` when a handler needs to build its own replies. In this example, the application
+frames the reply and passes the bytes to `GrpcResponse`:
 
 ```python
 from volucer_worker import Worker, grpc
 
 worker = Worker.connect()
-worker.on_grpc(lambda request, worker: grpc.GrpcResponse.message(encode_reply(request)))
-worker.run(handler)
+worker.on_grpc(lambda request, worker: grpc.GrpcResponse.message(frame(reply.SerializeToString())))
+worker.run(page_handler)
 ```
 
-`grpc.GrpcResponse.message(payload)` takes the **framed bytes** — the compression flag and
-the big-endian length included. This SDK does not ship a protobuf encoder, because doing so
-would put a schema in the transport.
+Use `grpc.frame()` and `grpc.unframe()` to encode or decode messages. The frame contains a
+compression-flag byte and a big-endian length. The SDK does not include a protobuf encoder, and
+`protobuf` is not a package dependency. Message classes are detected by their interface: they can
+be constructed without arguments and provide `ParseFromString` and `SerializeToString`. Without a
+protobuf runtime, no RPC methods are registered. The unit suite also runs without protobuf installed.
+
+### A complete example
+
+`examples/grpc.proto`, `examples/serve_grpc.py`, and `examples/grpc_client.py` demonstrate the
+complete flow: generated `protoc` messages, a service implementation, and a client that reads the
+status from the response trailers. The backend TOML configuration is in `examples/serve_grpc.py`.
 
 ## Tests
 

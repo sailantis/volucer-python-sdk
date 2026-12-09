@@ -9,25 +9,74 @@ unreleased is not installed by anyone until the tag exists.
 
 ## [Unreleased]
 
+Available from PyPI when this version is tagged.
+
 ### Added
 
+- **gRPC service support.** `grpc.ServiceDispatcher` registers services by gRPC service name and
+  handles calls. It removes request framing, parses the payload using the message class specified
+  by the handler method's annotation, frames the reply, and maps failures to gRPC status codes.
+  Handlers are classes with methods shaped `(ctx, request) -> reply`; they do not need to implement
+  an interface or inherit from a `grpc_tools` stub. The dispatcher resolves handlers once during
+  registration through a `resolver`, allowing framework integrations to provide their container.
+
+  `grpc.Context` provides call metadata (client headers without the HTTP envelope), peer address,
+  cookies, TLS state, and a values bag for wrappers. `grpc.GrpcStatusException` raises any of the
+  17 gRPC status codes by name. The dispatcher returns `UNIMPLEMENTED` for unregistered services
+  or methods, including the registered service or method names in its response, and
+  `INVALID_ARGUMENT` when the body does not contain exactly one framed message.
+
+- **`grpc.load()` loads `grpc_services.py`.** The SDK provides shared service-registration loading
+  for framework integrations. If the file is absent, the dispatcher is returned unchanged. If it
+  exists but does not define a callable, loading fails at startup.
+
+- **`Worker.run_grpc()`** serves a gRPC dispatcher without registering page handlers. For workers
+  serving both pages and gRPC, use `on_grpc()` with `run()`.
+
+- **`Request.grpc_method()` and `Request.cookies()`.** `grpc_method()` validates a call path
+  (`/pkg.Service/Method`, with two dot-separated protobuf identifiers) before removing query text.
+  `cookies()` exposes cookie values to handlers; workers do not provide `$_COOKIE`.
+
+- **gRPC examples:** `examples/grpc.proto`, `examples/serve_grpc.py`, and
+  `examples/grpc_client.py` demonstrate generated `protoc` messages, a service implementation, and
+  a client that reads the status from the gRPC trailers.
+
+- **`tests/test_grpc_end_to_end.py`** sends a gRPC call to the server using a `protoc`-generated
+  message and verifies that the status is returned in the trailers.
+
+### Fixed
+
+- **`GrpcResponse` is accepted as a handler return value.** `Worker.on_grpc()` now uses a gRPC
+  response normalizer: `GrpcResponse` is returned unchanged, `bytes` and `str` are treated as the
+  framed payload, and `None` represents a successful call with no message. Other return types are
+  rejected with their type identified. `tests/test_grpc_wire.py` covers these cases through the
+  worker loop.
+
+- **gRPC failures use gRPC status responses.** Failures return `INTERNAL` in the trailers, with
+  the reason omitted from the client response. HTTP requests continue to receive a 500 response.
+
+- **gRPC calls are not dispatched to the HTTP handler.** If no gRPC handler is registered, the call
+  returns `UNIMPLEMENTED`, even when an HTTP handler is configured.
+
 - **Server-owned WebSockets.** `Worker.serve_websocket(handler)` serves sockets on `worker` and
-  `attach` backends; `Worker.on_websocket(handler)` registers the handler so a worker can serve pages
-  and sockets. Events provide a `WebSocket` with the connection ID, event type, message, and handshake
-  URI and headers on `open`, allowing authentication at connection time. The return value sends the
-  reply frame; handler errors are reported without closing the connection.
+  `attach` backends. `Worker.on_websocket(handler)` registers a handler for workers that serve both
+  pages and sockets. Events provide a `WebSocket` with the connection ID, event type, and message.
+  The `open` event also includes the handshake URI and headers for connection-time authentication.
+  The handler's return value is sent as the reply frame; handler errors are reported without
+  closing the connection.
 
-  Volucer owns the socket and parses RFC 6455 frames, so idle connections use no worker slot. Each
-  message is handled as an ordinary request, and the handshake advertises the `websocket` capability
-  so only compatible workers receive events.
+  Volucer owns the socket and parses RFC 6455 frames, so idle connections do not use a worker slot.
+  Each message is handled as an ordinary request. The handshake advertises the `websocket`
+  capability so events are sent only to compatible workers.
 
-  `send()`, `send_to()`, and `publish()` send to connections or channels; `join()`, `leave()`, and
-  `channels()` manage membership. `close()` closes with a code, and `connection_count` reports the
-  count. `publish()` reaches all channel members in one round trip; its `closed` result identifies slow
-  clients disconnected with `1011`.
+  `send()`, `send_to()`, and `publish()` send messages to connections or channels. `join()`,
+  `leave()`, and `channels()` manage channel membership. `close()` closes a connection with a code,
+  and `connection_count` reports the number of connections. `publish()` reaches all channel members
+  in one round trip; its `closed` result identifies slow clients disconnected with code `1011`.
 
-- **`Rpc.websocket()` and `WebSocketClient`** let cron jobs, queue consumers, and CLI tools use the
-  same `websocket.*` namespace over `[rpc]`, targeting connections or channels without a worker slot.
+- **`Rpc.websocket()` and `WebSocketClient`** allow cron jobs, queue consumers, and CLI tools to
+  use the `websocket.*` namespace over `[rpc]` to target connections or channels without using a
+  worker slot.
 
 ## [0.2.0] - 2026-11-16
 

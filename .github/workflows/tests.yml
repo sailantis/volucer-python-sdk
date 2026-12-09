@@ -26,7 +26,12 @@ jobs:
           # job below, where a real server exists. Discovering it here is what made the failure
           # unreadable -- `VOLUCER_E2E` is not set in this step, so with no binary it *skipped*,
           # and a skipped job looks exactly like a passing one.
-          python -m unittest tests.test_wire_format tests.test_worker tests.test_wsgi tests.test_rpc -v
+          #
+          # `test_grpc` and `test_grpc_wire` are here, not in `e2e`: the dispatcher's status
+          # mapping and the loop's reply shape need no server, and they are the tests that would
+          # have caught the README's broken `GrpcResponse` example.
+          python -m unittest tests.test_wire_format tests.test_worker tests.test_wsgi tests.test_rpc \
+            tests.test_grpc tests.test_grpc_wire -v
 
   # The end-to-end suite drives a real server, so it is its own job: a build failure is then
   # reported as itself, and -- the reason it moved out of `test` -- it cannot be gated off by
@@ -56,6 +61,25 @@ jobs:
       - name: Install the server's build dependencies
         run: sudo apt-get update && sudo apt-get install -y nasm cmake build-essential
 
+      # The gRPC end-to-end test calls a service whose messages `protoc` generates, so the job
+      # needs both the compiler and the runtime the generated module imports. The SDK itself
+      # still needs neither -- this is the application's dependency, which is the distinction
+      # `examples/serve_grpc.py` documents.
+      - name: Install protoc and the protobuf runtime
+        run: |
+          sudo apt-get install -y protobuf-compiler
+          protoc --version
+          python -m pip install "protobuf>=7,<8"
+
+      # `--pyi_out` is not on every protoc, so the stubs are generated only if the flag works:
+      # they are editor support and nothing in the suite reads them.
+      - name: Generate the example's messages
+        run: |
+          mkdir -p examples/gen
+          protoc --python_out=examples/gen --pyi_out=examples/gen examples/grpc.proto \
+            || protoc --python_out=examples/gen examples/grpc.proto
+          find examples/gen -name '*.py' | sort
+
       - name: Build the server
         run: cargo build --manifest-path volucer/Cargo.toml
 
@@ -68,6 +92,8 @@ jobs:
             echo "the server did not build, so there is nothing for the suite to talk to"
             exit 1
           }
+          # `test_grpc_end_to_end` is the other half: a real gRPC call, a `protoc`-generated
+          # message, and the status read out of the trailer section where gRPC puts it.
           VOLUCER_BIN="$PWD/volucer/target/debug/volucer" \
           VOLUCER_E2E=1 \
-          python -m unittest tests.test_end_to_end -v
+          python -m unittest tests.test_end_to_end tests.test_grpc_end_to_end -v

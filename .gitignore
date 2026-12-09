@@ -205,6 +205,13 @@ cython_debug/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 
+# The example's `protoc` output. Not committed, because a generated module carries a gencode
+# version that pins the runtime major: `protoc` 36 emits one that refuses to load on protobuf 6,
+# so a committed copy would be unusable for anyone whose runtime is older than the compiler that
+# happened to produce it. Generate it instead -- `examples/serve_grpc.py` prints the command, and
+# the gRPC end-to-end test skips until it has been run.
+examples/gen/
+
 # Ruff stuff:
 .ruff_cache/
 

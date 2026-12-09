@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volucer-worker"
-version = "0.2.0"
+version = "0.3.0"
 description = "A Python worker SDK for the volucer worker protocol"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -37,7 +37,10 @@ Repository = "https://github.com/sailantis/volucer-python-sdk"
 Issues = "https://github.com/sailantis/volucer-python-sdk/issues"
 
 [tool.setuptools]
-packages = ["volucer_worker"]
+# Both the package and its `grpc` subpackage. `setuptools` lists packages explicitly here, so a
+# subpackage that is not named is silently left out of the wheel -- and the failure only shows up
+# in an installed copy, long after the test suite (which runs from the source tree) has passed.
+packages = ["volucer_worker", "volucer_worker.grpc"]
 
 [tool.setuptools.package-data]
 volucer_worker = ["py.typed"]

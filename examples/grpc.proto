@@ -1,0 +1,31 @@
+// A minimal service, to show the whole path working: `protoc` output, real
+// protobuf messages, the SDK dispatcher, and the bytes on the wire.
+//
+// Generate the Python classes with:
+//
+//     protoc --python_out=examples/gen --pyi_out=examples/gen examples/grpc.proto
+//
+// That needs nothing but `protoc`. The generated modules import `google.protobuf`
+// at runtime, which is the application's choice -- the SDK itself needs no codec
+// and serves HTTP just as well without one.
+
+syntax = "proto3";
+
+package greeter.v1;
+
+message HelloRequest {
+  string name = 1;
+
+  // A second field, so the example shows that more than one value survives the
+  // round trip rather than only proving a string echoes back.
+  int32 excitement = 2;
+}
+
+message HelloReply {
+  string message = 1;
+  int64 served_at_ms = 2;
+}
+
+service Greeter {
+  rpc SayHello(HelloRequest) returns (HelloReply);
+}

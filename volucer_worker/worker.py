@@ -31,10 +31,12 @@ import sys
 import time
 from typing import Any, Callable, Iterable
 
-from . import protocol
-from . import message
+from .grpc import GrpcResponse
 from .message import Job, Request, Response, WebSocket, iter_headers
 from .protocol import ProtocolError
+from . import message
+from . import protocol
+from . import grpc
 
 #: The environment variable naming a socket to connect to instead of using stdio.
 #:
@@ -590,20 +592,39 @@ class Worker:
         app_status = 0
 
         try:
-            if request.is_grpc and self._grpc_handler is not None:
-                result = self._grpc_handler(request, self)
+            if request.is_grpc:
+                # **A call branches once, by media type, and never falls through to the HTTP
+                # handler.** A page handler that happens to answer 200 would otherwise answer a
+                # gRPC call with a page the client cannot decode, and the server would report the
+                # missing status as INTERNAL -- a handler bug disguised as a transport failure.
+                if self._grpc_handler is not None:
+                    response = _normalise_grpc(self._grpc_handler(request, self))
+                else:
+                    # A call the worker registered no handler for is UNIMPLEMENTED rather than a
+                    # 500: a method the application does not implement is one it is entitled to
+                    # refuse.
+                    response = GrpcResponse.fail(
+                        grpc.UNIMPLEMENTED, "this worker registered no gRPC handler"
+                    ).to_response()
             elif self._http_handler is not None:
-                result = self._http_handler(request, self)
+                response = _normalise(self._http_handler(request, self))
             else:
-                # A gRPC call with no gRPC handler is UNIMPLEMENTED rather than a 500: a
-                # method the application does not implement is one it is entitled to refuse.
-                result = Response.text("Not Implemented\n", 501)
-            response = _normalise(result)
+                response = Response.text("Not Implemented\n", 501)
         except Exception as error:  # noqa: BLE001 — a handler may raise anything
             self.diagnose(
                 f"uncaught {type(error).__name__} while serving {request.uri}: {error}"
             )
-            response = Response.text("Internal Server Error\n", 500)
+            # **A gRPC failure is still a 200.** The outcome lives in the trailers, so answering
+            # 500 would make the server report INTERNAL for a call whose status it can no longer
+            # read -- and the client would be told the transport failed, not the call. The
+            # exception message is not forwarded: it is as likely to hold a connection string as
+            # an explanation.
+            response = (
+                GrpcResponse.fail(grpc.INTERNAL, "the application failed while serving this call")
+                .to_response()
+                if request.is_grpc
+                else Response.text("Internal Server Error\n", 500)
+            )
             app_status = 1
 
         duration_us = int((time.perf_counter() - started) * 1_000_000)
@@ -1085,6 +1106,30 @@ class Worker:
         """Register the handler for gRPC calls, which arrive as ordinary REQUESTs."""
         self._grpc_handler = handler
 
+    def run_grpc(self, dispatcher: Any) -> None:
+        """Serve a gRPC :class:`~volucer_worker.grpc.ServiceDispatcher`, and nothing else.
+
+        The shortcut for a worker that only speaks gRPC -- :meth:`on_grpc` followed by :meth:`run`,
+        where the HTTP handler is one that says by name that it has no routes rather than leaving
+        the caller to invent it. A worker that serves both calls the two halves separately::
+
+            worker.on_grpc(lambda request, worker: dispatcher.handle(request))
+            worker.run(handler)
+
+        ``dispatcher`` is duck-typed to anything with a ``handle(request)`` method, so an
+        application is free to supply its own.
+        """
+        self.on_grpc(lambda request, _worker: dispatcher.handle(request))
+
+        def _no_routes(request: Request, _worker: "Worker") -> Any:
+            return Response.text(
+                "this worker serves gRPC calls; an HTTP request reached it because its backend "
+                "has no HTTP route and this process has no HTTP handler\n",
+                404,
+            )
+
+        self.run(_no_routes)
+
 
 def _pairs(value: Any) -> list[tuple[str, str]]:
     """A ``[[name, value], …]`` field, filtered to the shape it claims to be.
@@ -1121,33 +1166,70 @@ def _optional_int(data: dict[str, Any], key: str) -> int | None:
         return None
 
 
-def _normalise(result: Any) -> Response:
-    """Turn whatever the handler returned into a :class:`Response`.
+def _normalise(response: Any) -> Response:
+    """Turn whatever an HTTP handler returned into a :class:`Response`.
 
     The tuple form is WSGI's ``(status, headers, body)``, because that is what a framework
     adapter naturally produces and converting at the boundary is cheaper than making every
     adapter build the SDK's type.
-    """
-    if isinstance(result, Response):
-        return result
 
-    if isinstance(result, tuple) and len(result) == 3:
-        status, headers, body = result
+    A gRPC handler goes through :func:`_normalise_grpc` instead, because the two have different
+    defaults: an HTTP handler returning ``None`` means "an empty page", and a call returning
+    ``None`` means "a successful call with no message".
+    """
+    if isinstance(response, Response):
+        return response
+
+    if isinstance(response, GrpcResponse):
+        return response.to_response()
+
+    if isinstance(response, tuple) and len(response) == 3:
+        status, headers, body = response
         payload = body if isinstance(body, bytes) else str(body).encode()
         return Response(int(status), list(iter_headers(headers)), payload)
 
-    if isinstance(result, bytes):
-        return Response(200, [("Content-Type", "application/octet-stream")], result)
+    if isinstance(response, bytes):
+        return Response(200, [("Content-Type", "application/octet-stream")], response)
 
-    if isinstance(result, str):
-        return Response.html(result)
+    if isinstance(response, str):
+        return Response.html(response)
 
-    if result is None:
+    if response is None:
         return Response.html("")
 
     raise ProtocolError(
         "a worker handler must return a Response, bytes, str, a (status, headers, body) "
-        f"tuple or None, got {type(result).__name__}"
+        f"tuple or None, got {type(response).__name__}"
+    )
+
+
+def _normalise_grpc(response: Any) -> Response:
+    """Turn whatever a gRPC handler returned into the :class:`Response` a client can read.
+
+    The three shapes PHP accepts, and for the same reasons: ``None`` is a **successful** call with
+    no message rather than an empty page, a ``str`` or ``bytes`` value is the framed payload, and a
+    :class:`~volucer_worker.grpc.GrpcResponse` is taken as given.
+
+    Anything else is refused rather than coerced. There is no honest status to invent for a handler
+    that returned a list, and a reply with no ``grpc-status`` is what the server reports as
+    ``INTERNAL`` anyway -- so the failure is named here, where a diagnostic can say which handler it
+    was, and the caller's exception path turns it into the status the client sees.
+    """
+    if isinstance(response, GrpcResponse):
+        return response.to_response()
+
+    if response is None:
+        return GrpcResponse.ok().to_response()
+
+    if isinstance(response, bytes):
+        return GrpcResponse.message(response).to_response()
+
+    if isinstance(response, str):
+        return GrpcResponse.message(response.encode()).to_response()
+
+    raise ProtocolError(
+        "a gRPC handler must return a GrpcResponse, bytes, str or None, got "
+        f"{type(response).__name__}"
     )
 
 

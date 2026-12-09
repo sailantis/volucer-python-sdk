@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Iterable
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 #: Header names that may legitimately appear more than once on a response.
 #:
@@ -84,11 +85,64 @@ class Request:
     def content_type(self) -> str | None:
         return self.header("content-type")
 
+    def cookies(self) -> dict[str, str]:
+        """The cookies the client sent.
+
+        A worker has no SAPI, so an application reading a session off a request needs this rather
+        than a superglobal. A repeated name keeps the first value, which is what a CGI environment
+        would have done.
+        """
+        header = self.header("cookie")
+        if not header:
+            return {}
+
+        found: dict[str, str] = {}
+        for pair in header.split(";"):
+            name, separator, value = pair.partition("=")
+            if not separator:
+                continue
+            name = unquote(name.strip())
+            if not name or name in found:
+                continue
+            found[name] = unquote(value)
+        return found
+
+    def grpc_method(self) -> tuple[str, str] | None:
+        """The gRPC ``(service, method)`` from ``/service/method``, or ``None`` if the path is not one.
+
+        An absolute-form target (``http://host/pkg.Service/Method``) is reduced to its path first,
+        because a proxy may forward one. Everything after the path is **kept**, deliberately: gRPC
+        addresses a method by its path alone, so a query string is not part of a call, and
+        ``/pkg.Service/Method?x=1`` is refused rather than silently tolerated -- the ``?`` is not a
+        byte a protobuf identifier may contain, so the strict identifier rule already covers it.
+
+        ``urlsplit`` rather than string surgery, because ``/foo?x=http://y/pkg.Service/Method``
+        contains ``://`` in its *query* and a naive split would read the query as the path. That is
+        also what the PHP SDK's ``parse_url(..., PHP_URL_PATH)`` does, so the two agree.
+
+        A call path is exactly two segments, and both must be dot-separated protobuf identifiers --
+        case-sensitive, ``[A-Za-z_][A-Za-z0-9_]*`` per part. The server only routes well-formed paths
+        to a worker, so a failure here is a client that built the path wrong, and the dispatcher
+        answers ``INVALID_ARGUMENT`` rather than guessing.
+        """
+        path = urlsplit(self.uri).path if "://" in self.uri else self.uri
+
+        if not path.startswith("/"):
+            return None
+
+        service, separator, method = path[1:].partition("/")
+        if not separator or not method or "/" in method:
+            return None
+        if not _is_proto_name(service) or not _is_proto_name(method):
+            return None
+
+        return service, method
+
     @property
     def is_grpc(self) -> bool:
         """Whether this request is a gRPC call.
 
-        The media type decides, on both sides of the channel — see
+        The media type decides, on both sides of the channel -- see
         `docs/worker-protocol.md`. A worker that serves both HTTP routes and gRPC services
         is the ordinary shape, so this is the question an adapter asks rather than
         something the loop decides for it.
@@ -98,6 +152,16 @@ class Request:
             return False
         rest = media_type.removeprefix("application/grpc")
         return rest == "" or rest[0] in ";+-"
+
+
+_PROTO_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def _is_proto_name(name: str) -> bool:
+    """Whether a dot-separated name contains valid, case-sensitive protobuf identifiers."""
+    if not name:
+        return False
+    return all(_PROTO_NAME.match(part) for part in name.split("."))
 
 
 #: The three kinds of event a WebSocket connection produces.
