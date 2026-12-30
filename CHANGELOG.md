@@ -9,6 +9,14 @@ unreleased is not installed by anyone until the tag exists.
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.5.0] - 2026-12-30
+
+Installed by `pip install volucer-worker` from this tag. A **minor** release: requests and
+WebSocket events expose the authenticated user (`REMOTE_USER`) and the verified client
+certificate from mutual TLS. A server without either sends nothing and nothing changes.
+
 ### Added
 
 - `Request.remote_user`, and `REMOTE_USER` and `AUTH_TYPE` in the WSGI environment, for a request
@@ -170,7 +178,8 @@ gains a capability the server opts into, and nothing a worker application does c
 First release: the worker protocol, the request/response exchange, the call plane, and the
 attach supervisor.
 
-[Unreleased]: https://github.com/sailantis/volucer-python-sdk/compare/v0.4.0...main
+[Unreleased]: https://github.com/sailantis/volucer-python-sdk/compare/v0.5.0...main
+[0.5.0]: https://github.com/sailantis/volucer-python-sdk/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sailantis/volucer-python-sdk/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sailantis/volucer-python-sdk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sailantis/volucer-python-sdk/compare/v0.1.0...v0.2.0
