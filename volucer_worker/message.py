@@ -217,6 +217,9 @@ class WebSocket:
 
     #: The call plane the helpers below reach the server over.
     _calls: object = None
+    #: The user the server's ``basic_auth`` admitted the handshake for, or ``""``. The same on every
+    #: event of the connection: the handshake is the only request the client sends.
+    remote_user: str = ""
 
     @property
     def text(self) -> str:
@@ -378,6 +381,7 @@ def websocket_event(metadata: dict[str, object], body: bytes) -> WebSocket | Non
         binary=event.get("binary") is True,
         protocol=_header_value(metadata, "sec-websocket-protocol"),
         headers=_wire_pairs(metadata.get("headers")),
+        remote_user=str(metadata.get("remote_user", "")),
     )
 
 

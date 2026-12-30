@@ -99,6 +99,7 @@ class Channel:
         body: bytes = b"",
         headers: list[tuple[str, str]] | None = None,
         uri: str = "/ws?room=7",
+        head: dict[str, object] | None = None,
     ) -> "Channel":
         """A REQUEST carrying a `websocket` field, which is what the server sends for one event.
 
@@ -124,6 +125,7 @@ class Channel:
                             "kind": kind,
                             "binary": binary,
                         },
+                        **(head or {}),
                     }
                 ),
             ).encode()
@@ -656,6 +658,18 @@ class WebSocketTest(unittest.TestCase):
         self.assertEqual("message", event.event)
         self.assertEqual(b"hello", event.payload, "the body is the message, untouched")
         self.assertEqual(7, event.connection)
+
+    def test_the_authenticated_user_reaches_the_handler(self) -> None:
+        captured: list = []
+        self.run_event(
+            Channel()
+            .hello()
+            .websocket(1, body=b"a", head={"remote_user": "alice"})
+            .websocket(3, body=b"b"),
+            capture=captured,
+        )
+
+        self.assertEqual(["alice", ""], [event.remote_user for event in captured])
 
     def test_the_reply_becomes_the_response_body_and_is_a_frame(self) -> None:
         channel = self.run_event(
