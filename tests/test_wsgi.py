@@ -56,6 +56,22 @@ class EnvironTest(unittest.TestCase):
         self.assertNotIn("REMOTE_USER", anonymous)
         self.assertNotIn("AUTH_TYPE", anonymous)
 
+    def test_a_verified_client_certificate_is_ssl_client(self) -> None:
+        env = wsgi.environ(
+            Request(
+                uri="/",
+                client_cert_subject="CN=alice, O=Example",
+                client_cert_cn="alice",
+            )
+        )
+        self.assertEqual("SUCCESS", env["SSL_CLIENT_VERIFY"])
+        self.assertEqual("CN=alice, O=Example", env["SSL_CLIENT_S_DN"])
+        self.assertEqual("alice", env["SSL_CLIENT_S_DN_CN"])
+
+        anonymous = wsgi.environ(Request(uri="/"))
+        self.assertNotIn("SSL_CLIENT_VERIFY", anonymous)
+        self.assertNotIn("SSL_CLIENT_S_DN", anonymous)
+
     def test_the_scheme_comes_from_the_frame_not_from_a_header(self) -> None:
         # The child process has no socket, so this flag is the only evidence there is. A
         # deployment behind TLS that reported `http` here would generate `http://` links to

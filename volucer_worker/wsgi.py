@@ -111,6 +111,13 @@ def environ(request: Request, server_port: str = "") -> dict[str, Any]:
         env["REMOTE_USER"] = request.remote_user
         env["AUTH_TYPE"] = "Basic"
 
+    # The variable names nginx writes for a verified client certificate.
+    if request.client_cert_subject or request.client_cert_cn:
+        env["SSL_CLIENT_VERIFY"] = "SUCCESS"
+        env["SSL_CLIENT_S_DN"] = request.client_cert_subject
+        if request.client_cert_cn:
+            env["SSL_CLIENT_S_DN_CN"] = request.client_cert_cn
+
     for key, value in request.headers:
         upper = key.upper().replace("-", "_")
         if upper in ("CONTENT_TYPE", "CONTENT_LENGTH"):

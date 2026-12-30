@@ -671,6 +671,25 @@ class WebSocketTest(unittest.TestCase):
 
         self.assertEqual(["alice", ""], [event.remote_user for event in captured])
 
+    def test_the_verified_client_certificate_reaches_the_handler(self) -> None:
+        captured: list = []
+        self.run_event(
+            Channel()
+            .hello()
+            .websocket(
+                1,
+                body=b"a",
+                head={"client_cert": {"subject": "CN=alice, O=Example", "cn": "alice"}},
+            )
+            .websocket(3, body=b"b"),
+            capture=captured,
+        )
+
+        self.assertEqual(
+            [("CN=alice, O=Example", "alice"), ("", "")],
+            [(event.client_cert_subject, event.client_cert_cn) for event in captured],
+        )
+
     def test_the_reply_becomes_the_response_body_and_is_a_frame(self) -> None:
         channel = self.run_event(
             Channel().hello().websocket(1, body=b"hi"),

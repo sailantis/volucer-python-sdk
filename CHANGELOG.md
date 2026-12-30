@@ -14,6 +14,12 @@ unreleased is not installed by anyone until the tag exists.
 - `Request.remote_user`, and `REMOTE_USER` and `AUTH_TYPE` in the WSGI environment, for a request
   that volucer's `basic_auth` authenticated. A server without it sends nothing and nothing changes.
 - `WebSocket.remote_user`, the same name on every event of an authenticated connection.
+- `Request.client_cert_subject` and `Request.client_cert_cn`, read from the request head's
+  `client_cert` object, and `SSL_CLIENT_VERIFY`, `SSL_CLIENT_S_DN` and `SSL_CLIENT_S_DN_CN` in the
+  WSGI environment for a connection volucer verified with mutual TLS. A server without it sends
+  nothing and nothing changes.
+- `WebSocket.client_cert_subject` and `WebSocket.client_cert_cn`, the same on every event of a
+  connection that presented a verified client certificate.
 
 ## [0.4.0] - 2026-12-09
 

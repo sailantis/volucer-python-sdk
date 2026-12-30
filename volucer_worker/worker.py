@@ -611,6 +611,8 @@ class Worker:
             https=metadata.get("https") is True,
             body=body,
             remote_user=str(metadata.get("remote_user", "")),
+            client_cert_subject=message.client_cert_field(metadata, "subject"),
+            client_cert_cn=message.client_cert_field(metadata, "cn"),
         )
 
         started = time.perf_counter()

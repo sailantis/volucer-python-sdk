@@ -42,6 +42,10 @@ class Request:
     body: bytes = b""
     #: The user volucer's ``basic_auth`` admitted, or an empty string.
     remote_user: str = ""
+    #: The verified client certificate's subject DN, or an empty string.
+    client_cert_subject: str = ""
+    #: The verified client certificate's common name, or an empty string.
+    client_cert_cn: str = ""
 
     def header(self, name: str) -> str | None:
         """The first value of a header, case-insensitively, or None."""
@@ -220,6 +224,10 @@ class WebSocket:
     #: The user the server's ``basic_auth`` admitted the handshake for, or ``""``. The same on every
     #: event of the connection: the handshake is the only request the client sends.
     remote_user: str = ""
+    #: The verified client certificate's subject DN, or ``""`` when the connection presented none.
+    client_cert_subject: str = ""
+    #: The verified client certificate's common name, or ``""`` when it has none.
+    client_cert_cn: str = ""
 
     @property
     def text(self) -> str:
@@ -382,7 +390,22 @@ def websocket_event(metadata: dict[str, object], body: bytes) -> WebSocket | Non
         protocol=_header_value(metadata, "sec-websocket-protocol"),
         headers=_wire_pairs(metadata.get("headers")),
         remote_user=str(metadata.get("remote_user", "")),
+        client_cert_subject=_cert_field(metadata.get("client_cert"), "subject"),
+        client_cert_cn=_cert_field(metadata.get("client_cert"), "cn"),
     )
+
+
+def client_cert_field(metadata: dict[str, object], key: str) -> str:
+    """One field of a request head's ``client_cert`` object, or ``""``."""
+    return _cert_field(metadata.get("client_cert"), key)
+
+
+def _cert_field(cert: object, key: str) -> str:
+    """One field of the optional ``client_cert`` object in a request head, or ``""``."""
+    if not isinstance(cert, dict):
+        return ""
+    value = cert.get(key)
+    return value if isinstance(value, str) else ""
 
 
 def _header_value(metadata: dict[str, object], name: str) -> str | None:
