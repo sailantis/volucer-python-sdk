@@ -9,7 +9,10 @@ unreleased is not installed by anyone until the tag exists.
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- `Request.remote_user`, and `REMOTE_USER` and `AUTH_TYPE` in the WSGI environment, for a request
+  that volucer's `basic_auth` authenticated. A server without it sends nothing and nothing changes.
 
 ## [0.4.0] - 2026-12-09
 

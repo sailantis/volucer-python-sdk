@@ -106,6 +106,11 @@ def environ(request: Request, server_port: str = "") -> dict[str, Any]:
         # Named with a `volucer.` prefix so nothing mistakes it for WSGI.
         env["volucer.script_filename"] = request.script_filename
 
+    # Present only when the server checked a password.
+    if request.remote_user:
+        env["REMOTE_USER"] = request.remote_user
+        env["AUTH_TYPE"] = "Basic"
+
     for key, value in request.headers:
         upper = key.upper().replace("-", "_")
         if upper in ("CONTENT_TYPE", "CONTENT_LENGTH"):

@@ -610,6 +610,7 @@ class Worker:
             script_filename=str(metadata.get("script_filename", "")),
             https=metadata.get("https") is True,
             body=body,
+            remote_user=str(metadata.get("remote_user", "")),
         )
 
         started = time.perf_counter()

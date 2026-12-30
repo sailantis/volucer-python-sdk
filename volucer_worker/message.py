@@ -40,6 +40,8 @@ class Request:
     script_filename: str = ""
     https: bool = False
     body: bytes = b""
+    #: The user volucer's ``basic_auth`` admitted, or an empty string.
+    remote_user: str = ""
 
     def header(self, name: str) -> str | None:
         """The first value of a header, case-insensitively, or None."""

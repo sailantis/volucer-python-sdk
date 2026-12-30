@@ -47,6 +47,15 @@ class EnvironTest(unittest.TestCase):
         # framework picks whichever it documents.
         self.assertEqual("example.test:8443", env["HTTP_HOST"])
 
+    def test_the_authenticated_user_is_remote_user(self) -> None:
+        env = wsgi.environ(Request(uri="/", remote_user="alice"))
+        self.assertEqual("alice", env["REMOTE_USER"])
+        self.assertEqual("Basic", env["AUTH_TYPE"])
+
+        anonymous = wsgi.environ(Request(uri="/"))
+        self.assertNotIn("REMOTE_USER", anonymous)
+        self.assertNotIn("AUTH_TYPE", anonymous)
+
     def test_the_scheme_comes_from_the_frame_not_from_a_header(self) -> None:
         # The child process has no socket, so this flag is the only evidence there is. A
         # deployment behind TLS that reported `http` here would generate `http://` links to
